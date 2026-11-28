@@ -28,7 +28,7 @@ import { C, MONO } from '../lib/tokens'
 import { matches, parse } from '@logguber/shared'
 import type { Bucket, LogRow, SearchResponse } from '../lib/types'
 import { QueryEditor } from './QueryEditor'
-import { TrafficHistogram } from './TrafficHistogram'
+import { NO_BUCKETS, TrafficHistogram } from './TrafficHistogram'
 import { LogDataGrid, RawLogStream } from './LogDataGrid'
 import { RequestInspector } from './RequestInspector'
 import { useStatusFacts } from './status-context'
@@ -313,7 +313,7 @@ export function LiveConsole() {
     return () => window.removeEventListener('keydown', onKey)
   }, [selected, visible])
 
-  const buckets: Bucket[] = history?.buckets ?? []
+  const buckets: Bucket[] = history?.buckets ?? NO_BUCKETS
 
   return (
     <Box

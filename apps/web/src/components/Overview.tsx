@@ -11,7 +11,7 @@ import { C, MONO } from '../lib/tokens'
 import type { OverviewResponse, SearchResponse } from '../lib/types'
 import { MetricStrip, bucketsToSpark, type Metric } from './MetricStrip'
 import { Panel, RankedBars } from './Panel'
-import { TrafficHistogram } from './TrafficHistogram'
+import { NO_BUCKETS, TrafficHistogram } from './TrafficHistogram'
 import { TimeRangeSelector } from './TimeRangeSelector'
 import { useStatusFacts } from './status-context'
 import { LatencyIndicator, StatusCodeIndicator } from './indicators'
@@ -192,7 +192,7 @@ export function Overview() {
           }}
         >
           <Panel title="Request volume" hint={'per ' + (range === '7d' || range === '30d' ? 'day' : 'hour')} span={2} minHeight={210}>
-            <TrafficHistogram buckets={data?.buckets ?? []} height={160} />
+            <TrafficHistogram buckets={data?.buckets ?? NO_BUCKETS} height={160} />
           </Panel>
 
           <Panel title="Status codes" hint={sample?.rows.length ? 'from ' + sample.rows.length + ' sampled lines' : undefined}>

@@ -7,7 +7,7 @@ import { useConsole } from '../store/console'
 import { C } from '../lib/tokens'
 import type { Bucket } from '../lib/types'
 import { TimeRangeSelector } from './TimeRangeSelector'
-import { TrafficHistogram } from './TrafficHistogram'
+import { NO_BUCKETS, TrafficHistogram } from './TrafficHistogram'
 import { Panel } from './Panel'
 import { Cell, EmptyRow, TableHead } from './LogExplorer'
 import { useStatusFacts } from './status-context'
@@ -87,7 +87,7 @@ export function Traffic() {
 
       <Box sx={{ flex: 1, overflow: 'auto', p: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
         <Panel title="Volume" hint={isFetching ? 'loading' : 'requests and errors'} minHeight={180}>
-          <TrafficHistogram buckets={data?.buckets ?? []} />
+          <TrafficHistogram buckets={data?.buckets ?? NO_BUCKETS} />
         </Panel>
 
         <Panel
