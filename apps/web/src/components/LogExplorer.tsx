@@ -11,7 +11,7 @@ import { useConsole } from '../store/console'
 import { C, MONO } from '../lib/tokens'
 import type { LogRow, SearchResponse } from '../lib/types'
 import { QueryEditor } from './QueryEditor'
-import { TrafficHistogram } from './TrafficHistogram'
+import { NO_BUCKETS, TrafficHistogram } from './TrafficHistogram'
 import { LogDataGrid, RawLogStream } from './LogDataGrid'
 import { RequestInspector } from './RequestInspector'
 import { TimeRangeSelector } from './TimeRangeSelector'
@@ -139,7 +139,7 @@ export function LogExplorer() {
 
       <Box sx={{ flex: 'none', borderBottom: '1px solid ' + C.border, background: C.panel, px: 1, pt: 1 }}>
         <Box sx={{ px: 1, fontSize: 10, color: C.muted }}>Volume over {range}</Box>
-        <TrafficHistogram buckets={data?.buckets ?? []} height={76} />
+        <TrafficHistogram buckets={data?.buckets ?? NO_BUCKETS} height={76} />
       </Box>
 
       <Box sx={{ flex: 1, display: 'flex', minHeight: 0 }}>

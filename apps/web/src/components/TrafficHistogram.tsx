@@ -2,7 +2,7 @@
 
 import dynamic from 'next/dynamic'
 import Box from '@mui/material/Box'
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import { C, MONO } from '../lib/tokens'
 
 // ApexCharts touches window at import time, so it only loads in the browser.
@@ -17,10 +17,30 @@ export interface Bucket {
   errors: number
 }
 
+/** The empty case, shared so it is the same array every render.
+ *
+ *  Every call site used to write `?? []`, which is a new array each render and
+ *  therefore a new prop — enough on its own to make the memo below useless, and
+ *  it bites hardest while the page is still loading. */
+export const NO_BUCKETS: Bucket[] = []
+
 /** Stacked columns: clean traffic plus errors, so a spike in failures is
  *  visible against volume rather than hidden inside it. Clicking a column
  *  narrows the time range to that interval. */
-export function TrafficHistogram({
+/** Memoised, and that is load-bearing rather than tidy.
+ *
+ *  This chart is SVG, drawn by ApexCharts, and it is on screen in the live view
+ *  by default. Without the memo it re-rendered on every parent render — ten
+ *  times a second as lines arrive — and react-apexcharts redraws the chart when
+ *  it re-renders, whether or not the data moved. Chrome absorbed that. Firefox
+ *  did not: measured on the live view at 300 lines/sec, it was the difference
+ *  between 15% of wall clock stalled in frames over 50ms and 2%, and between
+ *  hovering or scrolling costing 9-15% and costing nothing. Buckets change
+ *  every 15 to 60 seconds, so there is nothing to redraw at the arrival rate.
+ *
+ *  A call site passing an inline `onPick` arrow, or a fresh `buckets` array,
+ *  puts all of that straight back. */
+export const TrafficHistogram = memo(function TrafficHistogram({
   buckets,
   height = 92,
   onPick,
@@ -132,4 +152,4 @@ export function TrafficHistogram({
       />
     </Box>
   )
-}
+})
