@@ -1,7 +1,10 @@
 import {
   DEFAULT_HEADER_ALLOWLIST,
   DEFAULT_REDACT_KEYS,
+  FORWARDING_HEADERS,
   byteLength,
+  isSecretHeaderName,
+  scrubUrlValue,
   redactBody,
   redactHeaders,
   safeStringify,
@@ -34,6 +37,88 @@ test('default lists match the spec exactly', () => {
     'credential', 'card', 'cardnumber', 'cvv', 'ssn', 'otp', 'refresh_token',
     'passwd', 'pwd', 'jwt', 'bearer', 'cookie', 'sessionid',
   ])
+})
+
+test('a URL value is cut back to scheme, host and path when it carries anything else', () => {
+  // The case this exists for: an OAuth redirect, where the token is in a value nobody named.
+  expect(scrubUrlValue('https://app.example.com/cb?code=abc&state=xyz')).toBe('https://app.example.com/cb')
+  expect(scrubUrlValue('https://user:pw@host.example.com/path')).toBe('https://host.example.com/path')
+  expect(scrubUrlValue('http://h/p#access_token=abc')).toBe('http://h/p')
+})
+
+test('a URL value with nothing to remove survives byte-for-byte', () => {
+  // Not merely an optimisation: an operator must be able to trust that an untrimmed URL is
+  // the whole URL, or every one of them becomes ambiguous.
+  for (const url of ['https://example.com/docs/page', 'http://h/', 'https://example.com']) {
+    expect(scrubUrlValue(url)).toBe(url)
+  }
+})
+
+test('a non-URL, a non-http scheme and an unparseable string are left alone', () => {
+  // new URL() accepts mailto: and would rewrite it into nonsense.
+  for (const v of ['mailto:a@b.com', 'not a url', '/relative/path?a=1', 'ftp://h/f?x=1', '', 'https://']) {
+    expect(scrubUrlValue(v)).toBe(v)
+  }
+  expect(scrubUrlValue(42)).toBe(42)
+  expect(scrubUrlValue(undefined)).toBeUndefined()
+})
+
+test("a trailing * is a prefix pattern, and '*' takes every header", () => {
+  const headers = { 'X-Forwarded-For': '1.2.3.4', 'CF-Ray': 'abc', Host: 'h', Accept: 'json' }
+  expect(redactHeaders(headers, ['x-*'])).toEqual({ 'x-forwarded-for': '1.2.3.4' })
+  expect(redactHeaders(headers, ['x-*', 'cf-*'])).toEqual({ 'x-forwarded-for': '1.2.3.4', 'cf-ray': 'abc' })
+  expect(Object.keys(redactHeaders(headers, ['*'])).sort()).toEqual(['accept', 'cf-ray', 'host', 'x-forwarded-for'])
+})
+
+test('a pattern cannot sweep up a credential: a secret-looking name is redacted, not captured', () => {
+  const swept = redactHeaders(
+    {
+      'X-Forwarded-For': '1.2.3.4',
+      'X-Api-Key': 'k',
+      'X-Auth-Token': 't',
+      'X-Csrf-Token': 'c',
+      'X-Amz-Security-Token': 'a',
+      'X-Session-Id': 's',
+      'X-Hub-Signature-256': 'h',
+      Authorization: 'Bearer b',
+      Cookie: 'sid=abc',
+    },
+    ['x-*'], // one pattern, nothing named: authorization and cookie are not in reach
+  )
+  expect(swept['x-forwarded-for']).toBe('1.2.3.4')
+  for (const key of ['x-api-key', 'x-auth-token', 'x-csrf-token', 'x-amz-security-token', 'x-session-id', 'x-hub-signature-256']) {
+    expect(swept[key]).toBe('[redacted]')
+  }
+  // Not matched by `x-*` at all, so not present rather than redacted.
+  expect('authorization' in swept).toBe(false)
+  expect('cookie' in swept).toBe(false)
+})
+
+test('a header named exactly is taken verbatim, even when it looks like a credential', () => {
+  // The escape hatch: naming a header is a decision, and the library does not overrule it.
+  expect(redactHeaders({ Authorization: 'Bearer b' }, ['authorization'])).toEqual({ authorization: 'Bearer b' })
+  expect(redactHeaders({ 'X-Api-Key': 'k' }, ['x-api-key'])).toEqual({ 'x-api-key': 'k' })
+  // Naming it and matching it: the name wins, because it is the more specific statement.
+  expect(redactHeaders({ 'X-Api-Key': 'k' }, ['x-*', 'x-api-key'])).toEqual({ 'x-api-key': 'k' })
+})
+
+test('a redacted pattern match is never also parsed as a URL', () => {
+  // referer is not secret-looking, but a hypothetical secret-looking URL header must not be
+  // handed to scrubUrl at all: redaction comes first and the value is gone by then.
+  expect(redactHeaders({ 'X-Auth-Referer': 'not a url' }, ['x-*'])).toEqual({ 'x-auth-referer': '[redacted]' })
+})
+
+test('the forwarding preset is all non-secret names, so none of it self-redacts', () => {
+  // If a name on this list were secret-looking, extending the allowlist with the preset would
+  // silently produce a column of [redacted] — the preset would look broken rather than wrong.
+  expect(FORWARDING_HEADERS.filter(isSecretHeaderName)).toEqual([])
+  const headers = Object.fromEntries(FORWARDING_HEADERS.map((h) => [h, 'v']))
+  const out = redactHeaders(headers, [...DEFAULT_HEADER_ALLOWLIST, ...FORWARDING_HEADERS])
+  expect(Object.keys(out).sort()).toEqual([...FORWARDING_HEADERS].sort())
+})
+
+test('an empty or whitespace allowlist entry matches nothing, rather than everything', () => {
+  expect(redactHeaders({ Host: 'h' }, ['', '  '])).toEqual({})
 })
 
 test('redacts secret-bearing keys at any depth, case-insensitively', () => {

@@ -23,11 +23,16 @@ describe('built package', () => {
     expect(typeof esm.createLogger).toBe('function')
   })
 
+  // Pinned so the surface only grows on purpose. The two constants are here because
+  // `headerAllowlist` replaces the default rather than extending it: without an export, every
+  // caller adding one header copies our seven into their code, where they stop tracking ours.
+  const SURFACE = ['DEFAULT_HEADER_ALLOWLIST', 'FORWARDING_HEADERS', 'createLogger', 'createSink']
+
   test('exports only the public runtime surface', async () => {
     const cjs = require(dist('index.js'))
     const esm = await import(dist('index.mjs'))
-    expect(Object.keys(cjs).sort()).toEqual(['createLogger', 'createSink'])
-    expect(Object.keys(esm).sort()).toEqual(['createLogger', 'createSink'])
+    expect(Object.keys(cjs).sort()).toEqual(SURFACE)
+    expect(Object.keys(esm).sort()).toEqual(SURFACE)
   })
 
   test('bundles shared, keeps ws and node:sqlite external, and ships declarations for both conditions', () => {

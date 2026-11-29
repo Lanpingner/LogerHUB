@@ -223,6 +223,22 @@ test('coerces array and numeric header values and survives odd ones', () => {
   expect(logged[0][2].meta.http.req.headers).toEqual({ 'content-length': '12', accept: 'a/b, c/d' })
 })
 
+test('a header allowlist pattern captures the forwarding chain and redacts a swept-up key', async () => {
+  const { app, entries } = await appWith({}, { headerAllowlist: ['x-*', 'cf-*'] })
+  await request(app)
+    .get('/users/1')
+    .set('X-Forwarded-For', '203.0.113.7, 10.0.0.1')
+    .set('CF-Ray', '8a1b2c3d4e5f6789-FRA')
+    .set('X-Api-Key', 'lgb_live_do_not_log_me')
+    .set('Accept', 'application/json')
+  const headers = (await entries())[0].meta.http.req.headers
+  expect(headers['x-forwarded-for']).toBe('203.0.113.7, 10.0.0.1')
+  expect(headers['cf-ray']).toBe('8a1b2c3d4e5f6789-FRA')
+  expect(headers['x-api-key']).toBe('[redacted]')
+  // The patterns replaced the default list, so a header neither names is gone entirely.
+  expect('accept' in headers).toBe(false)
+})
+
 test('headerAllowlist from the logger options is honoured', async () => {
   const { app, entries } = await appWith({}, { headerAllowlist: ['x-tenant'] })
   await request(app).get('/users/1').set('X-Tenant', 't1').set('User-Agent', 'curl')
@@ -761,6 +777,24 @@ test("a query key of __proto__ stays data and does not reach anything's prototyp
   const query = (await entries())[0].meta.http.req.query
   expect(Object.hasOwn(query, '__proto__')).toBe(true)
   expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+})
+
+test('a token hidden inside a URL-valued query parameter is cut out, not just key-redacted', async () => {
+  const { app, entries } = await appWith({})
+  // No key here is secret-looking, which is the whole point: key-based redaction cannot see
+  // inside a string, and this is the one place a credential hides without naming itself.
+  await request(app).get('/users/1?redirect_uri=' + encodeURIComponent('https://app.example.com/cb?code=SECRET'))
+  expect((await entries())[0].meta.http.req.query).toEqual({ redirect_uri: 'https://app.example.com/cb' })
+})
+
+test('allowFields restricts request content, so the query is not captured unless asked for', async () => {
+  const narrowed = await appWith({ bodies: 'always', allowFields: ['orderId'] })
+  await request(narrowed.app).get('/users/1?page=2')
+  expect((await narrowed.entries())[0].meta.http.req.query).toBeUndefined()
+
+  const asked = await appWith({ bodies: 'always', allowFields: ['orderId'], query: true })
+  await request(asked.app).get('/users/1?page=2')
+  expect((await asked.entries())[0].meta.http.req.query).toEqual({ page: '2' })
 })
 
 test('the matched route parameters are captured next to the pattern', async () => {

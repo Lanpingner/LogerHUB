@@ -4,6 +4,31 @@ export const DEFAULT_HEADER_ALLOWLIST: string[] = [
   'host', 'user-agent', 'content-type', 'content-length', 'accept', 'referer', 'x-request-id',
 ]
 
+/**
+ * What a proxy or CDN adds about the caller and the hop it came through: the forwarding chain,
+ * the CDN's own view of the client, and the trace ids that let a line be found in the CDN's logs.
+ *
+ * Not in the default allowlist, and the reason is not caution for its own sake: several of
+ * these carry the caller's IP address, and `captureIp` is off by default because an IP is
+ * personal data. Capturing `x-forwarded-for` by default would smuggle in through a header
+ * exactly what that option asks you to opt into. So this is a named preset:
+ *
+ *     headerAllowlist: [...DEFAULT_HEADER_ALLOWLIST, ...FORWARDING_HEADERS]
+ */
+export const FORWARDING_HEADERS: string[] = [
+  // The standard chain, and its RFC 7239 replacement.
+  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'x-forwarded-prefix',
+  'x-real-ip', 'forwarded', 'via',
+  // Cloudflare. cf-visitor carries the scheme the browser used; cf-ray ties a line to their log.
+  'cf-connecting-ip', 'cf-connecting-ipv6', 'cf-ipcountry', 'cf-ray', 'cf-visitor', 'cf-worker',
+  // Akamai, and Cloudflare Enterprise's rename of cf-connecting-ip.
+  'true-client-ip',
+  // The other big front doors.
+  'x-amzn-trace-id', 'x-amz-cf-id', 'x-azure-ref', 'x-azure-clientip',
+  'fastly-client-ip', 'fly-client-ip', 'x-vercel-id', 'x-vercel-ip-country', 'x-client-ip',
+  'x-nf-client-connection-ip',
+]
+
 export const DEFAULT_REDACT_KEYS: string[] = [
   'password', 'pass', 'token', 'secret', 'apikey', 'api_key', 'authorization',
   'credential', 'card', 'cardnumber', 'cvv', 'ssn', 'otp', 'refresh_token',
@@ -13,7 +38,34 @@ export const DEFAULT_REDACT_KEYS: string[] = [
 /** Keys containing any of these (after normalisation) are redacted. Deliberately no bare "key". */
 const SECRET_SUBSTRINGS = ['password', 'secret', 'token', 'credential', 'apikey', 'privatekey']
 
+/**
+ * Extra substrings that make a *header name* look like a credential, on top of the body set.
+ *
+ * Wider than the body list on purpose, because it guards a different thing. A body key is
+ * redacted inside a value someone chose to capture; this list decides whether a header a
+ * wildcard swept up is shown at all. `x-session-id`, `x-authenticated-as` and
+ * `x-hub-signature` are all credentials or near enough, and none contains a body-list
+ * substring. Over-redacting a header is a cosmetic loss; under-redacting one is a leak.
+ */
+const HEADER_SECRET_SUBSTRINGS = ['auth', 'session', 'cookie', 'signature', 'bearer', 'jwt', 'otp', 'csrf', 'nonce']
+
 const normaliseKey = (k: string): string => k.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '')
+
+/** True when a name is on a secret list, exactly or by containing a secret substring. */
+function looksSecret(key: string, exact: Set<string>, substrings: string[]): boolean {
+  const n = normaliseKey(key)
+  return n !== '' && (exact.has(n) || substrings.some((sub) => n.includes(sub)))
+}
+
+const DEFAULT_SECRET_KEYS = new Set(DEFAULT_REDACT_KEYS.map(normaliseKey))
+
+/**
+ * Whether a header name looks like it carries a credential. Only consulted for a header a
+ * wildcard matched: see `redactHeaders`.
+ */
+export function isSecretHeaderName(name: string): boolean {
+  return looksSecret(name, DEFAULT_SECRET_KEYS, [...SECRET_SUBSTRINGS, ...HEADER_SECRET_SUBSTRINGS])
+}
 
 const REDACTED = '[redacted]'
 const CIRCULAR = '[circular]'
@@ -23,23 +75,50 @@ export function byteLength(s: string): number {
   return Buffer.byteLength(s, 'utf8')
 }
 
-/** Keeps only allowlisted headers, lower-cased. Anything not named is dropped. */
+/**
+ * Keeps only allowlisted headers, lower-cased. Anything not matched is dropped.
+ *
+ * An entry ending in `*` is a prefix pattern, so `x-*` takes every `X-` header and `*` takes
+ * all of them. A pattern is convenient and indiscriminate in equal measure — `x-*` sweeps up
+ * `x-api-key`, `x-auth-token` and `x-amz-security-token` along with the forwarding chain — so
+ * a header matched by a pattern is checked against `isSecretHeaderName` and its value replaced
+ * by `[redacted]` if the name looks like a credential.
+ *
+ * A header named exactly is taken verbatim, secret-looking or not. The asymmetry is the point:
+ * naming `authorization` is a decision someone made and can be held to, while matching `x-*`
+ * is a net, and a net must not be able to catch a credential nobody thought about. It also
+ * keeps the escape hatch open — a deliberate `['authorization']` still works.
+ */
 export function redactHeaders(
   headers: unknown,
   allowlist: string[] = DEFAULT_HEADER_ALLOWLIST,
 ): Record<string, string> {
   if (headers === null || typeof headers !== 'object') return {}
   try {
-    const allowed = new Set(allowlist.map((h) => h.toLowerCase()))
+    const named = new Set<string>()
+    const prefixes: string[] = []
+    for (const raw of allowlist) {
+      const entry = raw.trim().toLowerCase()
+      if (entry === '') continue
+      if (entry.endsWith('*')) prefixes.push(entry.slice(0, -1))
+      else named.add(entry)
+    }
     const out: Record<string, string> = {}
     for (const [name, value] of Object.entries(headers)) {
       const key = name.toLowerCase()
-      if (!allowed.has(key)) continue
+      const byName = named.has(key)
+      if (!byName && !prefixes.some((p) => key.startsWith(p))) continue
       let text: string
       if (typeof value === 'string') text = value
       else if (typeof value === 'number') text = String(value)
       else if (Array.isArray(value)) text = value.map(String).join(', ')
       else continue
+      // Only for a pattern match, and before any other handling: a redacted value must not
+      // then be parsed as a URL or otherwise inspected.
+      if (!byName && isSecretHeaderName(key)) {
+        out[key] = REDACTED
+        continue
+      }
       if (key === 'referer') {
         const safe = scrubUrl(text)
         if (safe === undefined) continue
@@ -61,6 +140,41 @@ function scrubUrl(raw: string): string | undefined {
   } catch {
     return undefined
   }
+}
+
+/**
+ * The same treatment for a URL that arrives as a *value* rather than as the `referer` header:
+ * an `?redirect_uri=https://app/cb?code=…` or a `https://user:pw@host/` is the one place a
+ * credential hides where no key name betrays it, which is why `referer` has been scrubbed since
+ * the beginning. Key-based redaction cannot see inside a string, so it has to happen here.
+ *
+ * Narrower than `scrubUrl` in two deliberate ways. Only `http(s)`, because `new URL` accepts
+ * `mailto:a@b` and would rewrite it into nonsense. And only when there is actually something
+ * to remove, so an ordinary link value survives byte-for-byte and an operator is not left
+ * wondering whether the trailing path was trimmed too.
+ */
+export function scrubUrlValue(value: unknown): unknown {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return value
+  try {
+    const u = new URL(value)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return value
+    if (u.search === '' && u.hash === '' && u.username === '' && u.password === '') return value
+    return scrubUrl(value) ?? value
+  } catch {
+    return value // unparseable: not a URL carrying anything, and mangling it helps nobody
+  }
+}
+
+/**
+ * `scrubUrlValue` over a flat map, following one level of array for a repeated query key.
+ * Flat on purpose: it is used for the query string and route parameters, which are flat.
+ */
+export function scrubUrlValues(map: Record<string, unknown>): Record<string, unknown> {
+  const out: [string, unknown][] = []
+  for (const [k, v] of Object.entries(map)) {
+    out.push([k, Array.isArray(v) ? v.map(scrubUrlValue) : scrubUrlValue(v)])
+  }
+  return Object.fromEntries(out)
 }
 
 /** Parses a string that looks like a JSON object/array; `undefined` when it is not one. */
@@ -91,10 +205,9 @@ export function redactBody(value: unknown, opts: RedactOptions = {}): unknown {
 function redactBodyUnsafe(value: unknown, opts: RedactOptions): unknown {
   // Custom keys extend the defaults; narrowing is what allowFields is for.
   const exact = new Set([...DEFAULT_REDACT_KEYS, ...(opts.redactKeys ?? [])].map(normaliseKey))
-  const isSecret = (key: string): boolean => {
-    const n = normaliseKey(key)
-    return n !== '' && (exact.has(n) || SECRET_SUBSTRINGS.some((s) => n.includes(s)))
-  }
+  // The body set only: a body key is not held to the wider header rules, where `auth` or
+  // `session` anywhere in a name is enough. `meta.session.items` is data, not a credential.
+  const isSecret = (key: string): boolean => looksSecret(key, exact, SECRET_SUBSTRINGS)
   const allow = opts.allowFields ? new Set(opts.allowFields) : undefined
   const ancestors = new Set<object>()
 
