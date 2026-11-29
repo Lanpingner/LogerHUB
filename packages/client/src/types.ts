@@ -90,7 +90,12 @@ export interface LoggerOptions {
   instance?: string | false
   /** Extends the default redacted body keys; it never replaces them. */
   redactKeys?: string[]
-  /** Replaces the default request-header allowlist. */
+  /**
+   * Replaces the default request-header allowlist. An entry ending in `*` is a prefix
+   * pattern (`'x-*'`, or `'*'` for every header); a header a pattern matched has its value
+   * redacted if its name looks like a credential, while one named exactly is taken verbatim.
+   * Extend rather than guess: `[...DEFAULT_HEADER_ALLOWLIST, ...FORWARDING_HEADERS]`.
+   */
   headerAllowlist?: string[]
   /** Prints every entry locally as well as streaming it. Off unless enabled. */
   console?: ConsoleConfig

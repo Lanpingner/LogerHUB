@@ -256,7 +256,33 @@ Redaction runs inside the client, before anything leaves the process.
 
 `host`, `user-agent`, `content-type`, `content-length`, `accept`, `referer`, `x-request-id`
 
-Every other header is dropped. That is why a new auth header (`x-internal-token`, a vendor signature, anything) cannot leak by omission: it is not captured unless someone adds it. Setting `headerAllowlist` on `createLogger` replaces this list, so name every header you want. `referer` has its query string and fragment stripped (and any userinfo), and is dropped if it is not a parseable URL.
+Every other header is dropped. That is why a new auth header (`x-internal-token`, a vendor signature, anything) cannot leak by omission: it is not captured unless someone adds it. Setting `headerAllowlist` on `createLogger` replaces this list, so name every header you want — import the default to extend it rather than restating it:
+
+```js
+import { createLogger, DEFAULT_HEADER_ALLOWLIST, FORWARDING_HEADERS } from '@leviathan.systems/logerhub-client'
+
+createLogger({ /* ... */, headerAllowlist: [...DEFAULT_HEADER_ALLOWLIST, ...FORWARDING_HEADERS] })
+```
+
+`referer` has its query string and fragment stripped (and any userinfo), and is dropped if it is not a parseable URL.
+
+### Patterns, and the proxy headers
+
+An allowlist entry ending in `*` is a prefix pattern. `'x-*'` takes every `X-` header, `'cf-*'` every Cloudflare one, `'*'` all of them:
+
+```js
+headerAllowlist: [...DEFAULT_HEADER_ALLOWLIST, 'x-*', 'cf-*']
+```
+
+**A pattern is a net, and a net catches things nobody thought about** — `x-*` sweeps up `x-api-key`, `x-auth-token`, `x-csrf-token`, `x-amz-security-token` and `x-hub-signature` along with the forwarding chain. So a header a *pattern* matched has its value replaced by `[redacted]` if its name looks like a credential, using a wider list than bodies get: the body substrings plus `auth`, `session`, `cookie`, `signature`, `bearer`, `jwt`, `otp`, `csrf` and `nonce`.
+
+A header you name **exactly** is captured verbatim, secret-looking or not. The asymmetry is deliberate: naming `authorization` is a decision someone made and can be held to, while matching `x-*` is not, and the escape hatch has to keep working.
+
+`FORWARDING_HEADERS` is the named alternative to a pattern — what a proxy or CDN adds about the caller, each header listed rather than matched:
+
+`x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `x-forwarded-port`, `x-forwarded-prefix`, `x-real-ip`, `forwarded`, `via`, `cf-connecting-ip`, `cf-connecting-ipv6`, `cf-ipcountry`, `cf-ray`, `cf-visitor`, `cf-worker`, `true-client-ip`, `x-amzn-trace-id`, `x-amz-cf-id`, `x-azure-ref`, `x-azure-clientip`, `fastly-client-ip`, `fly-client-ip`, `x-vercel-id`, `x-vercel-ip-country`, `x-client-ip`, `x-nf-client-connection-ip`
+
+**It is not in the default allowlist, and the reason is not caution for its own sake.** Several of these carry the caller's IP address, and `captureIp` is off by default because an IP is personal data. Capturing `x-forwarded-for` by default would smuggle in through a header exactly what that option asks you to opt into. Opting in is one line; having it happen behind your back is not something you can undo.
 
 **Body keys** are normalised (Unicode NFKC, lower-cased, everything except `a-z0-9` removed) and then redacted if either:
 
@@ -308,10 +334,22 @@ Every request entry also carries what the caller asked for and how big the excha
 `path` still has the query string stripped off it, and `route` is still the pattern — the
 cardinality of per-route counts depends on both. The query lives beside them as data instead.
 
-**Query values are redacted by key**, the same pass a body gets, so `?api_key=…` arrives as
-`[redacted]`. Capture is on by default, except under `bodies: 'never'` — which reads as "no
-request content at all" — and `query: true` or `query: false` overrides either way. Both maps are
-bounded by `maxBodyBytes` and are absent, rather than empty, when there was nothing to record.
+Values go through **two** redaction passes, because they catch different things:
+
+- **By key**, the same pass a body gets, so `?api_key=…` arrives as `[redacted]`.
+- **By value**, for a URL. `?redirect_uri=https://app/cb?code=SECRET` is recorded as
+  `https://app/cb` — scheme, host and path, the same treatment `referer` gets. A URL value is
+  the one place a credential hides without a key name betraying it, and key-based redaction
+  cannot see inside a string. A URL carrying nothing to remove is kept byte-for-byte, so an
+  untrimmed URL can be trusted to be the whole URL.
+
+Capture is on by default, and off when you have said request content is restricted — by
+`bodies: 'never'`, or by `allowFields`, which says only these named fields may leave the
+process. `query: true` or `query: false` overrides either way. (Under `allowFields` the maps are
+gated rather than filtered: those names are *body* field names, and filtering a query by them
+would almost always leave an empty map that reads as "nothing was sent" instead of "nothing was
+allowed".) Both maps are bounded by `maxBodyBytes` and are absent, rather than empty, when there
+was nothing to record.
 
 ```js
 app.use(log.expressMiddleware({ query: false }))   // paths and patterns only

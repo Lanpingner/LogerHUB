@@ -368,9 +368,14 @@ export const RequestInspector = memo(function RequestInspector({
                   {String(v)}
                 </Field>
               ))}
-              <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7 }}>
-                Headers are captured by allowlist, so anything carrying credentials — authorization, cookie,
-                x-api-key — never leaves your service.
+              <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7, maxWidth: 480 }}>
+                Headers are captured by allowlist. A header matched by a pattern such as{' '}
+                <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+                  x-*
+                </Box>{' '}
+                arrives redacted if its name looks like a credential; one the service named outright arrives
+                as it was sent, because naming it was a decision. Anything neither names never leaves the
+                service at all.
               </Box>
             </Box>
           ) : (
@@ -591,11 +596,12 @@ function RequestTab({ req }: { req: Record<string, unknown> }) {
             </Box>
           ) : null}
           <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7, maxWidth: 480 }}>
-            Values are redacted by key before they leave your service, the same pass a body gets — a{' '}
+            Values are redacted before they leave your service: by key, so a{' '}
             <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
               ?token=
             </Box>{' '}
-            never arrives here. The route pattern is stored separately, so these do not inflate per-route counts.
+            never arrives here, and by value, so a URL is cut back to its path and cannot smuggle one in its
+            own query. The route pattern is stored separately, so these do not inflate per-route counts.
           </Box>
         </Box>
       ) : null}

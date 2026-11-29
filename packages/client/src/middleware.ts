@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { redactBody, redactHeaders, truncateJson } from './redact'
+import { redactBody, redactHeaders, scrubUrlValues, truncateJson } from './redact'
 import { ulid } from './ulid'
 import { runWithPhases, RESERVED_PHASE_NAMES } from './phases'
 import type { ConsoleView } from './console'
@@ -111,7 +111,11 @@ function requestQuery(req: RequestLike, maxBytes: number): unknown {
     }
     // fromEntries, never `out[key] = v`: a literal `?__proto__=x` would otherwise
     // assign the prototype instead of a key.
-    return nonEmpty(truncateJson(redactBody(Object.fromEntries(entries)), maxBytes))
+    // Two passes, because they catch different things: scrubUrlValues finds a credential
+    // hidden inside a URL value, where no key name gives it away, and redactBody finds the
+    // ones the key does name. Neither subsumes the other.
+    const scrubbed = scrubUrlValues(Object.fromEntries(entries))
+    return nonEmpty(truncateJson(redactBody(scrubbed), maxBytes))
   } catch {
     return undefined
   }
@@ -129,7 +133,8 @@ function requestQuery(req: RequestLike, maxBytes: number): unknown {
 function requestParams(req: RequestLike, maxBytes: number): unknown {
   const p = req.params
   if (p === null || typeof p !== 'object' || Array.isArray(p)) return undefined
-  return nonEmpty(truncateJson(redactBody(p), maxBytes))
+  // A route parameter can be a URL too: `/proxy/:target` with an encoded one.
+  return nonEmpty(truncateJson(redactBody(scrubUrlValues(p as Record<string, unknown>)), maxBytes))
 }
 
 /**
@@ -162,9 +167,15 @@ export function createExpressMiddleware(
   const maxBytes =
     typeof opts.maxBodyBytes === 'number' && opts.maxBodyBytes >= 1 ? Math.floor(opts.maxBodyBytes) : DEFAULT_MAX_BODY_BYTES
   const rate = typeof opts.sampleRate === 'number' && Number.isFinite(opts.sampleRate) ? opts.sampleRate : 0
-  // On unless bodies are off entirely: `bodies: 'never'` is chosen to keep request content
-  // out of the logs, and a query string is request content. `query` overrides either way.
-  const captureQuery = opts.query ?? mode !== 'never'
+  // On unless the caller has restricted request content, by either of the two ways of saying
+  // so: `bodies: 'never'` keeps it out altogether, and `allowFields` says only these named
+  // fields may leave the process — a query string that ignored that would be a hole in it.
+  //
+  // Gated rather than filtered through `allowFields`: those names are body field names, and
+  // a body field is almost never also a query key or a route parameter, so filtering would
+  // leave an empty map that looks like "nothing was sent" instead of "nothing was allowed".
+  // `query` overrides in both directions.
+  const captureQuery = opts.query ?? (mode !== 'never' && opts.allowFields === undefined)
 
   return (req, res, next) => {
     let enter: ((next: () => void) => void) | undefined
