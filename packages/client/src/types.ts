@@ -194,6 +194,7 @@ export interface RequestLike extends IncomingMessage {
   originalUrl?: string
   baseUrl?: string
   route?: { path?: unknown }
+  params?: unknown
   body?: unknown
 }
 
@@ -215,6 +216,13 @@ export interface MiddlewareOptions {
   maxBodyBytes?: number
   /** When set, only these top-level body fields are captured. */
   allowFields?: string[]
+  /**
+   * Capture the query string and the matched route's parameters as `meta.http.req.query`
+   * and `meta.http.req.params`. Defaults to on, except under `bodies: 'never'`, which
+   * reads as "no request content at all". Both are redacted by key, as a body is, and
+   * bounded by `maxBodyBytes`.
+   */
+  query?: boolean
   /**
    * Extra fields for `meta.http`, read when the response finishes. This is where
    * application facts that are not dimensions belong: which auth path ran, whether

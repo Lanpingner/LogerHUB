@@ -86,6 +86,69 @@ function requestBody(req: RequestLike, maxBytes: number, allowFields?: string[])
 }
 
 /**
+ * The query string as data, next to the path rather than inside it.
+ *
+ * Parsed from the raw URL rather than read off `req.query`, for three reasons: it is the
+ * same shape whatever query parser Express is configured with (`extended` turns `a[b]=1`
+ * into a nested object and `simple` does not), it still exists on a plain
+ * `http.createServer` request, and it cannot be rewritten by a handler before the response
+ * finishes. A repeated key becomes an array, which is the only lossless rendering of
+ * `?tag=a&tag=b`.
+ *
+ * Redacted by key like a body: a query string is the single commonest place a token is
+ * pasted by accident, which is why `path` still has the string stripped off it.
+ */
+function requestQuery(req: RequestLike, maxBytes: number): unknown {
+  const raw = req.originalUrl ?? req.url ?? ''
+  const mark = raw.indexOf('?')
+  if (mark < 0) return undefined
+  try {
+    const search = new URLSearchParams(raw.slice(mark + 1))
+    const entries: [string, unknown][] = []
+    for (const key of new Set(search.keys())) {
+      const all = search.getAll(key)
+      entries.push([key, all.length > 1 ? all : all[0]])
+    }
+    // fromEntries, never `out[key] = v`: a literal `?__proto__=x` would otherwise
+    // assign the prototype instead of a key.
+    return nonEmpty(truncateJson(redactBody(Object.fromEntries(entries)), maxBytes))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The matched route's parameters: `/users/:id` together with the id it matched.
+ *
+ * This is the half of the request that `route` deliberately throws away — a pattern keeps
+ * usage counts bounded, but it cannot answer "which user?". Read at finish, so it is the
+ * parameters of the layer that answered. Express repopulates `req.params` per layer, so a
+ * request answered by middleware mounted above the route can leave the outer mount's
+ * parameters here instead of the inner route's.
+ */
+function requestParams(req: RequestLike, maxBytes: number): unknown {
+  const p = req.params
+  if (p === null || typeof p !== 'object' || Array.isArray(p)) return undefined
+  return nonEmpty(truncateJson(redactBody(p), maxBytes))
+}
+
+/**
+ * The request body's size as the caller declared it.
+ *
+ * Declared, not measured: measuring would mean attaching a `data` listener, which puts the
+ * stream into flowing mode and breaks every body parser mounted after us. A chunked request
+ * (and a GET) therefore has no size here, which is why the field is absent rather than 0 —
+ * "nothing was sent" and "nobody said" are different answers.
+ */
+function declaredRequestBytes(req: RequestLike): number | undefined {
+  const raw = req.headers['content-length']
+  const text = Array.isArray(raw) ? raw[0] : raw
+  if (typeof text !== 'string') return undefined
+  const n = Number(text)
+  return Number.isSafeInteger(n) && n >= 0 ? n : undefined
+}
+
+/**
  * One `kind: 'request'` entry per request, emitted when the response finishes, or when the
  * connection closes without finishing, so an aborted request is still counted. Nothing in here
  * may break the request: every foreign call is guarded and the original `write`/`end` always run.
@@ -99,6 +162,9 @@ export function createExpressMiddleware(
   const maxBytes =
     typeof opts.maxBodyBytes === 'number' && opts.maxBodyBytes >= 1 ? Math.floor(opts.maxBodyBytes) : DEFAULT_MAX_BODY_BYTES
   const rate = typeof opts.sampleRate === 'number' && Number.isFinite(opts.sampleRate) ? opts.sampleRate : 0
+  // On unless bodies are off entirely: `bodies: 'never'` is chosen to keep request content
+  // out of the logs, and a query string is request content. `query` overrides either way.
+  const captureQuery = opts.query ?? mode !== 'never'
 
   return (req, res, next) => {
     let enter: ((next: () => void) => void) | undefined
@@ -129,7 +195,7 @@ export function createExpressMiddleware(
     // Installed after captureResponse so its wrapper is outermost: capture's byte-copy work then
     // runs after the timestamp instead of inflating server_ms.
     const body = mode === 'never' ? undefined : captureResponse(res, mode, sampled, maxBytes)
-    const firstByte = markFirstByte(res)
+    const wire = watchWire(res)
     let emitted = false
 
     // The id is settled on entry, not on finish: the in-flight line must carry the
@@ -183,13 +249,15 @@ export function createExpressMiddleware(
           status,
           duration_ms: Number(finishAt - start) / 1e6,
           request_id: requestId,
-          req: { headers: redactHeaders(req.headers, opts.headerAllowlist) },
-          res: {},
+          req: requestFacts(req),
+          // Measured through our own wrapper, so it is the size that left this layer. A
+          // response that never wrote a body (204, 304, HEAD) is honestly 0, not absent.
+          res: { bytes: wire.bytes() } as Record<string, unknown>,
         }
         // Scalars on `http`, not entries of `http.timings`: that map is rendered as one flat
         // waterfall normalised by its sum, and server_ms contains any phase reported inside it.
         // Omitted together when no byte went out; the `aborted` flag already says why.
-        const firstByteAt = firstByte.at()
+        const firstByteAt = wire.at()
         if (firstByteAt !== undefined) {
           http.server_ms = Number(firstByteAt - start) / 1e6
           http.transit_ms = Number(finishAt - firstByteAt) / 1e6
@@ -259,6 +327,24 @@ export function createExpressMiddleware(
     }
   }
 
+  /** Headers, query and route parameters: what the caller asked for, minus the body. */
+  function requestFacts(req: RequestLike): Record<string, unknown> {
+    const out: Record<string, unknown> = { headers: redactHeaders(req.headers, opts.headerAllowlist) }
+    const declared = declaredRequestBytes(req)
+    if (declared !== undefined) out.bytes = declared
+    if (!captureQuery) return out
+    // Guarded as one: a malformed URL costs the query and the parameters, never the entry.
+    try {
+      const query = requestQuery(req, maxBytes)
+      if (query !== undefined) out.query = query
+      const params = requestParams(req, maxBytes)
+      if (params !== undefined) out.params = params
+    } catch {
+      out.query_capture_failed = true
+    }
+    return out
+  }
+
   function resolveExtra(req: RequestLike, res: ServerResponse): Record<string, unknown> {
     if (opts.resolveMeta === undefined) return {}
     try {
@@ -297,13 +383,23 @@ export function createExpressMiddleware(
 }
 
 /**
- * Records when the response first reaches the wire: the earliest of `writeHead`, `write` and
- * `end`. `writeHead` counts because a headers-only response (204, HEAD) may never write a body.
- * Set once and never overwritten, so a second `end()` or an error handler that answers after the
+ * Watches the response reach the wire, for two measurements taken from the same wrapper.
+ *
+ * `at()` is when the first byte went out: the earliest of `writeHead`, `write` and `end`.
+ * `writeHead` counts because a headers-only response (204, HEAD) may never write a body. Set
+ * once and never overwritten, so a second `end()` or an error handler that answers after the
  * route began cannot move the mark later and shrink the server time.
+ *
+ * `bytes()` is the body's size, summed from the chunks themselves rather than read off
+ * `content-length`, so a streamed or chunked response is measured too. Headers are not counted.
+ * A layer that wraps write/end after this one sits outside it, so a compression middleware
+ * mounted after the request middleware is counted by the bytes it emitted, and one mounted
+ * before it by the bytes the handler wrote. Pinned in middleware.test.ts, because the direction
+ * is a documented contract and reversing the mount order silently reverses the measurement.
  */
-function markFirstByte(res: ServerResponse): { at(): bigint | undefined } {
+function watchWire(res: ServerResponse): { at(): bigint | undefined; bytes(): number } {
   let firstByteAt: bigint | undefined
+  let bytes = 0
   const mark = (): void => {
     try {
       firstByteAt ??= process.hrtime.bigint()
@@ -311,14 +407,28 @@ function markFirstByte(res: ServerResponse): { at(): bigint | undefined } {
       // Timing is best effort; the response must go out regardless.
     }
   }
+  const count = (chunk: unknown, encoding: unknown): void => {
+    try {
+      const view = ArrayBuffer.isView(chunk) ? chunk : undefined
+      if (typeof chunk === 'string') {
+        const enc = typeof encoding === 'string' && Buffer.isEncoding(encoding) ? encoding : 'utf8'
+        bytes += Buffer.byteLength(chunk, enc)
+      } else if (view !== undefined) bytes += view.byteLength
+      // Anything else is `end(cb)` or `end()`: no payload to count.
+    } catch {
+      // A size that cannot be computed is worth less than the response.
+    }
+  }
   for (const name of ['writeHead', 'write', 'end'] as const) {
     const original = res[name] as (...a: unknown[]) => unknown
     res[name] = function (this: ServerResponse, ...args: unknown[]) {
       mark()
+      // Not writeHead: its arguments are the status and headers, not payload.
+      if (name !== 'writeHead') count(args[0], args[1])
       return original.apply(this, args)
     } as never
   }
-  return { at: () => firstByteAt }
+  return { at: () => firstByteAt, bytes: () => bytes }
 }
 
 interface ResponseCapture {

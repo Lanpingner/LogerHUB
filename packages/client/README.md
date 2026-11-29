@@ -294,6 +294,42 @@ Only parsed objects and arrays are captured. A raw `Buffer` or an unparsed strin
 
 `always` multiplies stored volume by the size of every body, up to `maxBodyBytes` (default 8192) per body; use it for debugging, not as a default. Bodies over `maxBodyBytes` are replaced by a truncation marker.
 
+## Query, route parameters and sizes
+
+Every request entry also carries what the caller asked for and how big the exchange was:
+
+| Field | What it is |
+|---|---|
+| `meta.http.req.query` | The query string as an object. A repeated key (`?tag=a&tag=b`) becomes an array. |
+| `meta.http.req.params` | The matched route's parameters: `/users/:id` together with the `id` it matched. |
+| `meta.http.req.bytes` | The request body's size, as the caller's `content-length` declared it. |
+| `meta.http.res.bytes` | The response body's size, counted from the bytes written. |
+
+`path` still has the query string stripped off it, and `route` is still the pattern — the
+cardinality of per-route counts depends on both. The query lives beside them as data instead.
+
+**Query values are redacted by key**, the same pass a body gets, so `?api_key=…` arrives as
+`[redacted]`. Capture is on by default, except under `bodies: 'never'` — which reads as "no
+request content at all" — and `query: true` or `query: false` overrides either way. Both maps are
+bounded by `maxBodyBytes` and are absent, rather than empty, when there was nothing to record.
+
+```js
+app.use(log.expressMiddleware({ query: false }))   // paths and patterns only
+```
+
+The two sizes are not measured the same way, and the difference matters when you read them:
+
+- **Request:** declared, not measured. Measuring would mean attaching a `data` listener to the
+  request stream, which puts it into flowing mode and breaks every body parser mounted after
+  this middleware. A chunked upload and a `GET` therefore have no size at all, which is why the
+  field is absent rather than `0`.
+- **Response:** measured exactly, from the chunks themselves, so a streamed or chunked response
+  is counted too. Headers are not included. The counter is installed where you mount the
+  middleware, and a wrapper mounted later sits outside it: a `compression()` layer mounted
+  *after* this middleware is counted by the compressed bytes it emitted, one mounted *before* it
+  by the bytes your handler wrote. Mount this middleware first to measure what went on the wire,
+  last to measure what your handlers produced.
+
 ## The spool
 
 Without a `spool` option the client holds undelivered batches in memory only (bounded by `batch.maxQueue`, oldest dropped first). Pass `spool: { dir }` to keep them on disk:
