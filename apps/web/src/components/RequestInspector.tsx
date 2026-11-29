@@ -340,6 +340,7 @@ export const RequestInspector = memo(function RequestInspector({
                 </Box>
               ) : null}
             </Field>
+            {tool ? null : <Field label="Size">{<Sizes req={req} res={res} />}</Field>}
             <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
             <Field label="Company">{row.company}</Field>
             <Field label="User">{row.user}</Field>
@@ -349,13 +350,7 @@ export const RequestInspector = memo(function RequestInspector({
           </Box>
         ) : null}
 
-        {active === 'Request' ? (
-          Object.keys(req).length ? (
-            <Json value={req} />
-          ) : (
-            <Empty what="request body or query" hint="Body capture defaults to errors only. Change it per service in the SDK options." />
-          )
-        ) : null}
+        {active === 'Request' ? <RequestTab req={req} /> : null}
 
         {active === 'Response' ? (
           Object.keys(res).length ? (
@@ -494,6 +489,124 @@ export const RequestInspector = memo(function RequestInspector({
     </Box>
   )
 })
+
+const bytesOf = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+
+/** Bytes in the units an operator reads: a payload is kB, a header line is B. */
+function humanBytes(n: number): string {
+  if (n < 1024) return n + ' B'
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' kB'
+  return (n / (1024 * 1024)).toFixed(2) + ' MB'
+}
+
+/** Request and response size as one line, in → out.
+ *
+ *  The two are not measured the same way and the tooltip says so: the request's is the
+ *  `content-length` its caller declared, the response's is counted from the bytes that
+ *  actually went out. A request that declared nothing (a GET, or a chunked upload) shows
+ *  a dash rather than a zero it did not earn. */
+function Sizes({ req, res }: { req: Record<string, unknown>; res: Record<string, unknown> }) {
+  const inBytes = bytesOf(req.bytes)
+  const outBytes = bytesOf(res.bytes)
+  if (inBytes === undefined && outBytes === undefined) return null
+  return (
+    <Tooltip
+      title="In: the content-length the caller declared — absent on a GET or a chunked upload. Out: the response body's bytes, counted as they were written, headers excluded."
+      placement="top"
+    >
+      <Box component="span" sx={{ cursor: 'help' }}>
+        <Box component="span" sx={{ color: inBytes === undefined ? C.muted : C.text }}>
+          {inBytes === undefined ? '—' : humanBytes(inBytes)}
+        </Box>
+        <Box component="span" sx={{ color: C.muted }}> in · </Box>
+        <Box component="span" sx={{ color: outBytes === undefined ? C.muted : C.text }}>
+          {outBytes === undefined ? '—' : humanBytes(outBytes)}
+        </Box>
+        <Box component="span" sx={{ color: C.muted }}> out</Box>
+      </Box>
+    </Tooltip>
+  )
+}
+
+/** A flat map, or undefined when there is nothing to show. */
+function asEntries(v: unknown): [string, unknown][] | undefined {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return undefined
+  const entries = Object.entries(v as Record<string, unknown>)
+  return entries.length ? entries : undefined
+}
+
+const scalar = (v: unknown): string =>
+  Array.isArray(v) ? v.map(scalar).join(', ') : v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)
+
+function KeyValues({ title, entries }: { title: string; entries: [string, unknown][] }) {
+  return (
+    <Box sx={{ mb: 2, '&:last-of-type': { mb: 0 } }}>
+      <Box sx={{ fontSize: 10.5, color: C.muted, mb: 0.5 }}>{title}</Box>
+      {entries.map(([k, v]) => (
+        <Field key={k} label={k}>
+          {scalar(v)}
+        </Field>
+      ))}
+    </Box>
+  )
+}
+
+/** What the caller asked for, in the order the question is usually asked: which
+ *  record (route parameters), narrowed how (query), with what (body). A single
+ *  JSON blob buries the first two under the third, which is why they are lists. */
+function RequestTab({ req }: { req: Record<string, unknown> }) {
+  const params = asEntries(req.params)
+  const query = asEntries(req.query)
+  const body = req.body
+  const failed = req.query_capture_failed === true
+
+  if (params === undefined && query === undefined && body === undefined && !failed) {
+    return (
+      <Empty
+        what="body, query or route parameters"
+        hint="This request carried no query string and matched no parameterised route. Bodies are captured for errors only by default — change `bodies` per service in the SDK options."
+      />
+    )
+  }
+
+  return (
+    <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+      {params || query || failed ? (
+        <Box
+          sx={{
+            flex: 'none',
+            p: 3,
+            pb: 2,
+            borderBottom: body !== undefined ? '1px solid ' + C.border : undefined,
+            maxHeight: '50%',
+            overflow: 'auto',
+          }}
+        >
+          {params ? <KeyValues title="Route parameters" entries={params} /> : null}
+          {query ? <KeyValues title="Query" entries={query} /> : null}
+          {failed ? (
+            <Box sx={{ fontSize: 11, color: C.warning, lineHeight: 1.7 }}>
+              The query string could not be read for this request, so it is missing rather than empty.
+            </Box>
+          ) : null}
+          <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7, maxWidth: 480 }}>
+            Values are redacted by key before they leave your service, the same pass a body gets — a{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              ?token=
+            </Box>{' '}
+            never arrives here. The route pattern is stored separately, so these do not inflate per-route counts.
+          </Box>
+        </Box>
+      ) : null}
+      {body !== undefined ? (
+        <Box sx={{ flex: 1, minHeight: 0 }}>
+          <Json value={body} />
+        </Box>
+      ) : null}
+    </Box>
+  )
+}
 
 function Empty({ what, hint, subject = 'request' }: { what: string; hint: string; subject?: string }) {
   return (

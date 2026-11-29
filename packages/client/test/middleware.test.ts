@@ -508,6 +508,19 @@ describe('response wrapping leaves the response intact', () => {
     expect('body' in e.meta.http.res).toBe(false)
   })
 
+  test('behind compression: the size counted is what that layer emitted, not what the handler wrote', async () => {
+    const { app, entries } = await appWith({})
+    // Mounted on the route, so compression wraps write/end AFTER this middleware did: its
+    // wrapper is the outer one and ours counts what came out of it. Mount compression before
+    // the middleware and the reverse holds. The direction is the documented contract, so pin it.
+    const payload = { pad: 'a'.repeat(4000) } // highly compressible, so the two sizes cannot coincide
+    app.get('/zip-size', compression({ threshold: 0 }), (_req, res) => void res.json(payload))
+    await request(app).get('/zip-size').set('Accept-Encoding', 'gzip')
+    const bytes = (await entries())[0].meta.http.res.bytes
+    expect(bytes).toBeGreaterThan(0)
+    expect(bytes).toBeLessThan(Buffer.byteLength(JSON.stringify(payload), 'utf8') / 2)
+  })
+
   test('a buffer the application reuses after writing does not alter the captured body', async () => {
     const { app, entries } = await appWith({ bodies: 'always' })
     app.get('/reuse', (_req, res) => {
@@ -725,5 +738,84 @@ test('preflights still count as requests', async () => {
   const e = (await entries())[0]
   expect(e.kind).toBe('request')
   expect(e.meta.http.method).toBe('OPTIONS')
+})
+
+test('the query string is captured as data, redacted, with the path still stripped', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/users/1?tag=a&tag=b&page=2&api_key=sekret&empty=')
+  const http = (await entries())[0].meta.http
+  expect(http.req.query).toEqual({ tag: ['a', 'b'], page: '2', api_key: '[redacted]', empty: '' })
+  // The path must stay clean: it is what per-path grouping and the console line read.
+  expect(http.path).toBe('/users/1')
+})
+
+test('a request with no query string has no query field, rather than an empty object', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/users/1')
+  expect((await entries())[0].meta.http.req.query).toBeUndefined()
+})
+
+test("a query key of __proto__ stays data and does not reach anything's prototype", async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/users/1?__proto__=polluted')
+  const query = (await entries())[0].meta.http.req.query
+  expect(Object.hasOwn(query, '__proto__')).toBe(true)
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+})
+
+test('the matched route parameters are captured next to the pattern', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/v1/items/9')
+  const http = (await entries())[0].meta.http
+  expect(http.route).toBe('/v1/items/:sku')
+  expect(http.req.params).toEqual({ sku: '9' })
+})
+
+test('an unparameterised route has no params field', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/health')
+  expect((await entries())[0].meta.http.req.params).toBeUndefined()
+})
+
+test("bodies: 'never' means no request content at all, including the query", async () => {
+  const { app, entries } = await appWith({ bodies: 'never' })
+  await request(app).get('/users/1?page=2')
+  const req = (await entries())[0].meta.http.req
+  expect(req.query).toBeUndefined()
+  expect(req.params).toBeUndefined()
+  // Headers are allowlisted, not request content: they stay.
+  expect(req.headers).toBeDefined()
+})
+
+test('query capture can be forced on under never, and off under a capturing mode', async () => {
+  const forced = await appWith({ bodies: 'never', query: true })
+  await request(forced.app).get('/users/1?page=2')
+  expect((await forced.entries())[0].meta.http.req.query).toEqual({ page: '2' })
+
+  const off = await appWith({ bodies: 'always', query: false })
+  await request(off.app).get('/users/1?page=2')
+  expect((await off.entries())[0].meta.http.req.query).toBeUndefined()
+})
+
+test('the response size is measured from the bytes written, not from content-length', async () => {
+  const { app, entries } = await appWith({})
+  // Chunked: three writes, no content-length header for the count to have come from.
+  const res = await request(app).get('/chunked')
+  expect((await entries())[0].meta.http.res.bytes).toBe(Buffer.byteLength(res.text, 'utf8'))
+})
+
+test('a response that writes no body is zero bytes, not missing', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).get('/head-only').expect(204)
+  expect((await entries())[0].meta.http.res.bytes).toBe(0)
+})
+
+test('the request size is the declared content-length, and absent when nothing was declared', async () => {
+  const { app, entries } = await appWith({})
+  await request(app).post('/echo').send({ hello: 'world' })
+  await request(app).get('/users/1')
+  const [posted, got] = await entries()
+  expect(posted.meta.http.req.bytes).toBe(Buffer.byteLength(JSON.stringify({ hello: 'world' }), 'utf8'))
+  expect(got.meta.http.req.bytes).toBeUndefined()
 })
 })
