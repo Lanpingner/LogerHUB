@@ -43,11 +43,24 @@ const SECRET_SUBSTRINGS = ['password', 'secret', 'token', 'credential', 'apikey'
  *
  * Wider than the body list on purpose, because it guards a different thing. A body key is
  * redacted inside a value someone chose to capture; this list decides whether a header a
- * wildcard swept up is shown at all. `x-session-id`, `x-authenticated-as` and
- * `x-hub-signature` are all credentials or near enough, and none contains a body-list
- * substring. Over-redacting a header is a cosmetic loss; under-redacting one is a leak.
+ * wildcard swept up is shown at all. `x-session-id`, `x-functions-key` and `x-hub-signature`
+ * are all credentials and none contains a body-list substring.
+ *
+ * Note `key`, which the body list deliberately omits: `key` as a body field is ordinary data
+ * (`{ key: 'eu-west' }`), while a header named `…-key` is almost always a credential —
+ * `x-api-key`, `x-functions-key`, `x-subscription-key`, `x-access-key`. The cost is that
+ * `x-idempotency-key` is redacted too, which is the right side to be wrong on: over-redacting
+ * a header loses a debugging aid, under-redacting one publishes a secret.
+ *
+ * **This list is a denylist guarding a wildcard, so it is structurally incomplete.** It can
+ * only ever cover the credential headers someone thought of. A service that must not leak a
+ * header it has not enumerated should not use a pattern at all — name its headers, which is
+ * what FORWARDING_HEADERS exists to make easy.
  */
-const HEADER_SECRET_SUBSTRINGS = ['auth', 'session', 'cookie', 'signature', 'bearer', 'jwt', 'otp', 'csrf', 'nonce']
+const HEADER_SECRET_SUBSTRINGS = [
+  'auth', 'session', 'cookie', 'bearer', 'jwt', 'otp', 'csrf', 'nonce',
+  'signature', 'sig', 'hmac', 'key', 'access', 'private', 'cred', 'subscription',
+]
 
 const normaliseKey = (k: string): string => k.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '')
 
