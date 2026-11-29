@@ -94,6 +94,35 @@ test('a pattern cannot sweep up a credential: a secret-looking name is redacted,
   expect('cookie' in swept).toBe(false)
 })
 
+test('real-world credential headers are all caught by a pattern sweep', () => {
+  // An auditable list rather than a claim. Every name here is a credential some vendor
+  // actually ships; four of them (x-functions-key, x-subscription-key, x-shopify-hmac-sha256,
+  // x-sig) were missed by the first version of this denylist and are why `key`, `sig`, `hmac`
+  // and `subscription` are on it. Add to this list before adding to the denylist.
+  const credentials = [
+    'x-api-key', 'x-apikey', 'x-auth-token', 'x-authorization', 'x-csrf-token', 'x-xsrf-token',
+    'x-session-id', 'x-sessiontoken', 'x-amz-security-token', 'x-amz-credential',
+    'x-goog-api-key', 'x-functions-key', 'x-subscription-key', 'x-ms-client-secret',
+    'x-shopify-hmac-sha256', 'x-hub-signature', 'x-hub-signature-256', 'x-signature', 'x-sig',
+    'x-access-key', 'x-access-token', 'x-private-token', 'x-gitlab-token', 'x-vault-token',
+    'x-plex-token', 'x-auth-email', 'x-refresh-token', 'x-jwt-assertion', 'x-nonce',
+    'x-client-secret', 'x-credentials', 'x-password', 'x-otp',
+  ]
+  const headers = Object.fromEntries(credentials.map((h) => [h, 'LEAKED']))
+  const out = redactHeaders(headers, ['x-*'])
+  const leaked = Object.entries(out).filter(([, v]) => v !== '[redacted]')
+  expect(leaked).toEqual([])
+  // Still present as keys, so an operator sees the header was sent and that we withheld it.
+  expect(Object.keys(out).sort()).toEqual([...credentials].sort())
+})
+
+test('the denylist is a denylist: a credential header nobody enumerated still gets through', () => {
+  // Documented, not wished away. This is the reason a service that cannot afford a leak names
+  // its headers instead of matching them, and the reason the test above is a list to extend.
+  expect(redactHeaders({ 'X-Acme-Doorcode': 'hunter2' }, ['x-*'])).toEqual({ 'x-acme-doorcode': 'hunter2' })
+  expect(redactHeaders({ 'X-Acme-Doorcode': 'hunter2' }, [...DEFAULT_HEADER_ALLOWLIST])).toEqual({})
+})
+
 test('a header named exactly is taken verbatim, even when it looks like a credential', () => {
   // The escape hatch: naming a header is a decision, and the library does not overrule it.
   expect(redactHeaders({ Authorization: 'Bearer b' }, ['authorization'])).toEqual({ authorization: 'Bearer b' })

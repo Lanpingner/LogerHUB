@@ -274,7 +274,11 @@ An allowlist entry ending in `*` is a prefix pattern. `'x-*'` takes every `X-` h
 headerAllowlist: [...DEFAULT_HEADER_ALLOWLIST, 'x-*', 'cf-*']
 ```
 
-**A pattern is a net, and a net catches things nobody thought about** — `x-*` sweeps up `x-api-key`, `x-auth-token`, `x-csrf-token`, `x-amz-security-token` and `x-hub-signature` along with the forwarding chain. So a header a *pattern* matched has its value replaced by `[redacted]` if its name looks like a credential, using a wider list than bodies get: the body substrings plus `auth`, `session`, `cookie`, `signature`, `bearer`, `jwt`, `otp`, `csrf` and `nonce`.
+**A pattern is a net, and a net catches things nobody thought about** — `x-*` sweeps up `x-api-key`, `x-auth-token`, `x-csrf-token`, `x-amz-security-token`, `x-functions-key` and `x-shopify-hmac-sha256` along with the forwarding chain. So a header a *pattern* matched has its value replaced by `[redacted]` if its name looks like a credential, using a wider list than bodies get: the body substrings plus `auth`, `session`, `cookie`, `bearer`, `jwt`, `otp`, `csrf`, `nonce`, `signature`, `sig`, `hmac`, `key`, `access`, `private`, `cred` and `subscription`.
+
+`key` is on that list and deliberately *not* on the body list: `{ key: 'eu-west' }` is ordinary data, while a header named `…-key` is almost always a credential. The cost is that `x-idempotency-key` is redacted too — the right side to be wrong on, since over-redacting a header loses a debugging aid and under-redacting one publishes a secret.
+
+**That list is a denylist guarding a wildcard, so it is structurally incomplete.** It covers the credential headers someone thought of; `x-acme-doorcode` is not one of them and a pattern will capture it. If a service cannot afford to leak a header nobody enumerated, do not give it a pattern — name its headers. That is what `FORWARDING_HEADERS` is for.
 
 A header you name **exactly** is captured verbatim, secret-looking or not. The asymmetry is deliberate: naming `authorization` is a decision someone made and can be held to, while matching `x-*` is not, and the escape hatch has to keep working.
 
