@@ -28,6 +28,7 @@ class StubGateway:
         self.path: str = ""
         self.connections = 0
         self._send_hello = True
+        self._reject: tuple[int, str] | None = None
         self._hello: dict[str, Any] = {"t": "hello", **{
             "maxEntriesPerBatch": 500, "maxBatchBytes": 1048576, "ackWindow": 8,
         }}
@@ -76,12 +77,21 @@ class StubGateway:
             return
 
         async def shutdown() -> None:
-            if self._server is not None:
-                self._server.close()
-                await self._server.wait_closed()
+            if self._server is None:
+                return
+            self._server.close()
+            # Bounded. A handler that closed its own socket — which `reject` does, because
+            # that is how the real gateway refuses a key — can leave `wait_closed()`
+            # waiting on a close handshake the client has already walked away from. Five
+            # seconds of that per test turned this file from 2s into 27s, and none of it
+            # was telling us anything: the server is being thrown away either way.
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), 0.5)
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
 
         try:
-            asyncio.run_coroutine_threadsafe(shutdown(), self._loop).result(5)
+            asyncio.run_coroutine_threadsafe(shutdown(), self._loop).result(3)
         except Exception:
             pass
         self._loop.call_soon_threadsafe(self._loop.stop)
@@ -106,7 +116,11 @@ class StubGateway:
             )
             self._sockets.add(socket)
             send_hello, auto_ack = self._send_hello, self._auto_ack
+            reject = self._reject
         try:
+            if reject is not None:
+                await socket.close(code=reject[0], reason=reject[1])
+                return
             if send_hello:
                 await socket.send(json.dumps(self._hello))
             async for message in socket:
@@ -128,6 +142,17 @@ class StubGateway:
         """Accept the socket and say nothing, as a hung or half-deployed gateway would."""
         with self._lock:
             self._send_hello = False
+
+    def reject(self, code: int = 4401, reason: str = "unauthorised") -> None:
+        """Upgrade and then close with a code, which is how the real gateway refuses.
+
+        Not a handshake failure: apps/ingest/src/server.ts calls `handleUpgrade` and *then*
+        `ws.close(4401)`, so a refused key reaches the client as a close frame on an
+        established socket. Reproducing that shape is the only way to test what the client
+        reports for it.
+        """
+        with self._lock:
+            self._reject = (code, reason)
 
     def set_hello(self, **fields: Any) -> None:
         with self._lock:
