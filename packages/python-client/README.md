@@ -349,8 +349,10 @@ cannot change for the life of the process.
 
 ## Choosing what reaches the gateway
 
-Separate from the console, and a much heavier setting: **a line below this threshold is
-gone.** Not echoed somewhere else, not in the archive.
+Separate from the console, and a much heavier setting. It does **not** suppress local
+output — the console is written first and this filter runs after, so the two compose. What
+it means is that a line below the threshold is never stored, with no second copy anywhere
+to go back to.
 
 ```python
 logerhub.init(..., level="info")       # debug never leaves the process

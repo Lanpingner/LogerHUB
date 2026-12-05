@@ -682,9 +682,11 @@ def create_logger(
     # env var at all. Passing `console=True/False` in code still wins over it.
     from .console import level_from_env, parse_console_level, printer_for, send_level_from_env, wants_console
 
-    # What reaches the gateway. Unlike the console threshold, a line below this is *gone* —
-    # not echoed somewhere else, not in the archive. Hence the default of None, meaning
-    # send everything: a logging client should not quietly decide what is not worth keeping.
+    # What reaches the gateway, and only that: the console is written first and this runs
+    # after, so `console_level="debug"` with `level="info"` keeps the terminal verbose
+    # while the archive stays clean. A line below the threshold is simply never stored,
+    # with no second copy anywhere — hence the default of None, meaning send everything,
+    # because a logging client should not quietly decide what is not worth keeping.
     send_threshold = parse_console_level(level) if level is not None else send_level_from_env()
 
     printer: Callable[[dict[str, Any]], None] | None = None
