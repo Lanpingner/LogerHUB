@@ -1,0 +1,160 @@
+# logerhub-client
+
+Stream structured logs from Python to a [LogerHUB](https://github.com/Lanpingner/LogerHUB) gateway: batched, spooled to disk, redacted before they leave the process.
+
+```bash
+pip install logerhub-client
+```
+
+Python 3.10+. One dependency (`websocket-client`), which has none of its own.
+
+## Quick start
+
+```python
+from logerhub import create_logger
+
+log = create_logger(
+    url="wss://logs.example.com/v1/stream",
+    api_key="lgb_live_…",
+    service="billing",
+    env="prod",
+    spool="/var/lib/billing/logerhub",   # survive a restart
+)
+
+log.info("charge captured", dims={"company_id": "acme"}, meta={"amount_cents": 1200})
+```
+
+Nothing connects until the first entry. `log.close()` drains what is queued; undelivered batches go to the spool for the next process.
+
+### Or through `logging`, with no call site rewritten
+
+```python
+import logging
+from logerhub import LogerHubHandler, create_logger
+
+log = create_logger(url=…, api_key=…, service="billing", env="prod")
+logging.getLogger().addHandler(LogerHubHandler(log))
+
+logging.getLogger("billing.invoices").info("charged %s cents", 1200)
+```
+
+The record's logger name arrives as `meta.logger`, `exc_info` as `meta.error` with its stack, and `extra={"dims": …, "meta": …}` as those fields. Other `extra` keys are ignored — `extra` is your namespace, and a library may attach anything to it.
+
+## Grouping a job's lines
+
+Set `task_id` and the console groups them: every line of one import run, one nightly job, one queue message.
+
+```python
+job = log.child(dims={"task_id": "nightly-import"})
+job.info("started", meta={"source": "s3://bucket/feed.csv"})
+job.warning("3 rows skipped")
+job.info("finished", meta={"rows": 10_412})
+```
+
+```python
+logging.getLogger("importer").info("started", extra={"task_id": "nightly-import"})
+```
+
+In the console, the **Related** tab on any of those lines links to all of them. `task:nightly-import` is the query. `trace_id` works identically and is the one to use when the work crosses services: a trace spans services, a task is one unit of work's own lines.
+
+## Levels
+
+Python's names and the wire's differ, so both spellings work and map to one wire level:
+
+| You write | Arrives as |
+|---|---|
+| `debug` | `debug` |
+| `info` | `info` |
+| `warn`, `warning` | `warn` |
+| `error`, `exception` | `error` |
+| `fatal`, `critical` | `fatal` |
+
+Through the handler, a level *between* the standard ones rounds **down**: 25 (the usual custom `NOTICE`) is an `info`, not a `warn`. Claiming a severity the application did not is worse than under-reporting it. An unrecognised level name becomes `info` rather than costing the line.
+
+## Redaction
+
+Values in `meta` are redacted **on your thread, before the entry is queued** — so a dict you keep mutating afterwards cannot change what was sent, and no secret waits in a queue to be scrubbed.
+
+- **By key:** `password`, `token`, `secret`, `apikey`, `authorization`, `cookie`, `cvv`, `ssn`, `jwt`, `sessionid` and similar, at any depth, case- and separator-insensitive. `redact_keys=[…]` extends the list; it never replaces it.
+- **By url value:** `{"redirect_uri": "https://app/cb?code=…"}` arrives as `https://app/cb`. A url is the one place a credential hides where no key name betrays it. A url with nothing to remove is kept byte-for-byte, so an untrimmed one is the whole url.
+
+Anything JSON cannot hold degrades rather than raising: `set` → list, `bytes` → `[bytes 12]`, `Decimal` → string, `datetime` → ISO, a cycle → `[circular]`, anything else → `repr`. **A logging call must not be able to take your program down**, and someone will put a `set` in `meta`.
+
+Values over `max_meta_bytes` (8192) are replaced by a marker that still reports the original size.
+
+## The spool
+
+Without `spool=` the client holds undelivered batches in memory only, bounded by `batch_max_queue` (10,000), dropping **oldest** first and reporting the count to the gateway — a drop is allowed, a silent drop is not.
+
+With `spool="/var/lib/app/logerhub"`:
+
+- **Bounds:** 256 MB and 7 days, oldest pruned first. One batch bigger than the budget is kept, because it is still the only thing you have.
+- **`spool_mode="on-failure"`** (default) touches the disk only while the gateway is unreachable. **`"always"`** writes every batch first, costing an I/O per batch and buying durability across a `SIGKILL`.
+- A corrupt spool file is moved aside and replaced, reported, not fatal.
+
+**Never point a Python and a Node client at the same spool directory.** The format is identical, which is why they would both claim the same rows and send them twice.
+
+## Threads, and fork
+
+One background thread, started on the first entry. `log.info()` enqueues and returns; the network, the disk and the retries all happen off your thread. Safe from any number of threads, and from async code — no event loop required.
+
+**Create the logger before you fork; log after.** That is what `gunicorn --preload`, uWSGI and Celery do, and it is the supported shape. The thread starts lazily precisely so that a parent which has not logged yet has no thread for a child to inherit.
+
+If the parent **has** logged before forking, the child may deadlock on its first network call. This is not a bug in this library — a plain `websocket.create_connection` in such a child hangs too, because a lock inside libc is held by a thread the child does not have, which is what CPython's own `DeprecationWarning: This process is multi-threaded, use of fork() may lead to deadlocks in the child` is about. No Python code can release it. The client detects the situation and reports one actionable line through `on_error`; to avoid it, either do not log before forking, or call `log.close()` in the parent first.
+
+## TLS
+
+Verified by default. For a private CA — `make cert` in the LogerHUB repo produces one:
+
+```python
+create_logger(…, ca_file="/etc/ssl/certs/internal-ca.pem")
+```
+
+`tls_verify=False` exists and should be a last resort: **anyone on the network path can then read every log line and forge new ones.** Prefer `ca_file`.
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `url`, `api_key`, `service`, `env` | — | required |
+| `dims` | `{}` | stamped on every entry |
+| `instance` | hostname | the replica identity; `False` omits it |
+| `spool`, `spool_mode` | `None`, `on-failure` | see above |
+| `spool_max_bytes`, `spool_max_age_ms` | 256 MB, 7 days | |
+| `redact_keys` | `()` | extends the defaults |
+| `max_meta_bytes` | 8192 | |
+| `batch_max_entries`, `batch_max_ms`, `batch_max_queue` | 500, 1000, 10000 | |
+| `tls_verify`, `ca_file` | `True`, `None` | |
+| `console` | `False` | echo entries to **stderr** |
+| `on_error` | rate-limited stderr | every internal failure |
+| `register_atexit` | `True` | flush on an orderly exit |
+
+`console` writes to stderr, not stdout: a CLI's stdout is its output and a stdio MCP server's is its protocol stream.
+
+## Instance identity
+
+Every entry carries an `instance` dimension, defaulting to `socket.gethostname()` — inside a container, the container id. It is what the console's Instances page is built on, and what answers "which replica?" without per-call-site configuration. `instance=False` opts out; a `dims={"instance": …}` you set yourself wins.
+
+## Not here yet
+
+HTTP request logging, MCP tool calls and WebSocket instrumentation are in the TypeScript client only. This package does standard log lines, deliberately — ask if you need the others.
+
+## Failure behaviour
+
+| What happens | What the client does |
+|---|---|
+| Gateway unreachable | Queues, then spools. Reconnects with jittered backoff to 30s. |
+| Gateway nacks retryably | Returns the batch to the spool and retries. |
+| Gateway nacks terminally | Drops the batch and reports it. Retrying a verdict is an infinite loop. |
+| No ack within 30s | Treats it as a retryable failure. |
+| Queue full, no spool | Drops oldest, counts it, tells the gateway on the next batch. |
+| Anything raises internally | Goes to `on_error`. Never to your call site. |
+
+## Development
+
+```bash
+uv venv .venv && VIRTUAL_ENV=.venv uv pip install -e '.[dev]'
+.venv/bin/pytest tests -q
+```
+
+`tests/test_ts_agreement.py` reads the TypeScript source and fails when the wire constants or the redaction lists drift from it. The suite runs on 3.10 and 3.14; `verify.mjs` at the repo root runs this client against a real gateway.

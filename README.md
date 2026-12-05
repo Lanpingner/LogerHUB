@@ -22,6 +22,7 @@ The parts:
 | Path | What it is |
 |---|---|
 | `packages/client` | The npm package your Express services install. |
+| `packages/python-client` | The pip package your Python services install: standard log lines. |
 | `apps/ingest` | The gateway. The only thing that writes to Loki, and where all auth lives. |
 | `apps/web` | The console: search, live tail, usage, admin. |
 | `packages/shared` | The wire protocol both sides agree on. |
@@ -385,6 +386,11 @@ SDK is involved; it wraps your own function, so a hand-rolled server works the s
 
 On a stdio MCP server, pass `console: { output: 'stderr' }` — stdout is the protocol
 stream.
+
+For Python, `pip install logerhub-client` and see `packages/python-client/README.md`. It
+covers standard log lines — levels, dimensions, metadata, task grouping — with the same
+spool, backoff and redaction guarantees. HTTP request, MCP and WebSocket logging are the
+TypeScript client only.
 
 `packages/client/README.md` has the full option list, the redaction rules, and the
 body-capture modes.
