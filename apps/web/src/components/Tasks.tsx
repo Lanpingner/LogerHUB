@@ -2,13 +2,15 @@
 
 import Box from '@mui/material/Box'
 import Tooltip from '@mui/material/Tooltip'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Search, X } from 'lucide-react'
 import { useConsole } from '../store/console'
 import { C, MONO } from '../lib/tokens'
 import { TimeRangeSelector } from './TimeRangeSelector'
 import { Panel } from './Panel'
 import { Cell, EmptyRow, TableHead } from './LogExplorer'
+import { TaskDetail } from './TaskDetail'
 import { useStatusFacts } from './status-context'
 
 interface TaskRow {
@@ -215,6 +217,83 @@ function Stamp({ ms }: { ms: number }) {
   )
 }
 
+/** Free-text filter over the task rows.
+ *
+ *  Client-side, over the rows already fetched, and deliberately not another query: the
+ *  page holds at most a few thousand tasks and filtering them in the browser is instant,
+ *  where a round trip per keystroke is not. The explorer is where a *query* belongs; this
+ *  is for finding a row you can nearly see. */
+function matchesSearch(task: TaskRow, needle: string): boolean {
+  if (needle === "") return true
+  const haystack = [
+    task.taskId,
+    task.env,
+    task.outcome,
+    task.result ?? "",
+    task.lastMessage,
+    task.exception?.type ?? "",
+    task.exception?.message ?? "",
+    ...task.services,
+    ...task.components,
+  ]
+    .join(" ")
+    .toLowerCase()
+  // Every term must match, so "failed upload" narrows rather than widens.
+  return needle
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((term) => haystack.includes(term))
+}
+
+function SearchBox({ value, onChange, count }: { value: string; onChange: (v: string) => void; count: number }) {
+  return (
+    <Box
+      sx={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 0.75,
+        px: 1,
+        height: 24,
+        borderRadius: '4px',
+        border: '1px solid ' + C.border,
+        background: C.bg,
+        '&:focus-within': { borderColor: C.accent },
+      }}
+    >
+      <Search size={12} color={C.muted} />
+      <Box
+        component="input"
+        value={value}
+        onChange={(e: React.ChangeEvent<HTMLInputElement>) => onChange(e.target.value)}
+        placeholder="filter tasks: id, service, component, outcome, message"
+        spellCheck={false}
+        sx={{
+          width: 320,
+          border: 'none',
+          outline: 'none',
+          background: 'transparent',
+          color: C.text,
+          fontFamily: MONO,
+          fontSize: 11,
+          '&::placeholder': { color: C.muted },
+        }}
+      />
+      {value ? (
+        <>
+          <Box sx={{ fontSize: 10.5, color: C.muted, whiteSpace: 'nowrap' }}>{count}</Box>
+          <Box
+            onClick={() => onChange('')}
+            sx={{ display: 'flex', cursor: 'pointer', color: C.muted, '&:hover': { color: C.text } }}
+          >
+            <X size={12} />
+          </Box>
+        </>
+      ) : null}
+    </Box>
+  )
+}
+
 /** One row per unit of work, reassembled from the lines that carry its `task_id`.
  *
  *  The view a worker fleet needs: a service pulls jobs from a queue, each job writes many
@@ -222,8 +301,10 @@ function Stamp({ ms }: { ms: number }) {
  *  wants one of those jobs back. Grouping by `task_id` is what makes that a row rather
  *  than a search you have to remember how to write. */
 export function Tasks() {
-  const { range, patchFilters } = useConsole()
+  const { range } = useConsole()
   const publish = useStatusFacts()
+  const [search, setSearch] = useState('')
+  const [openTaskId, setOpenTaskId] = useState<string | null>(null)
 
   const { data, isFetching } = useQuery<TasksResponse>({
     queryKey: ['tasks', range],
@@ -235,7 +316,8 @@ export function Tasks() {
     refetchInterval: 30_000,
   })
 
-  const rows = data?.rows ?? []
+  const all = data?.rows ?? []
+  const rows = useMemo(() => all.filter((task) => matchesSearch(task, search.trim())), [all, search])
   // One instant for the whole table: rows computing their own `Date.now()` would disagree
   // with each other by the render's duration, which is visible on a boundary like "in 0s".
   const now = data ? Date.now() : 0
@@ -276,6 +358,38 @@ export function Tasks() {
     publish({ matching: rows.length, tookMs: data?.tookMs, connection: 'live' })
   }, [publish, rows.length, data?.tookMs])
 
+  const openTask = useMemo(
+    () => (openTaskId === null ? undefined : all.find((t) => t.taskId === openTaskId)),
+    [all, openTaskId],
+  )
+
+  if (openTaskId !== null) {
+    return (
+      <TaskDetail
+        taskId={openTaskId}
+        onBack={() => setOpenTaskId(null)}
+        summary={
+          openTask ? (
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, fontSize: 11, color: C.muted }}>
+              <Box>
+                <Outcome task={openTask} />
+              </Box>
+              <Box>{duration(openTask.durationMs)}</Box>
+              <Box>
+                <Stamp ms={openTask.startedAt} /> → <Stamp ms={openTask.endedAt} />
+              </Box>
+              {openTask.rescheduledAt !== undefined ? (
+                <Box>
+                  next <NextRun task={openTask} now={now} />
+                </Box>
+              ) : null}
+            </Box>
+          ) : null
+        }
+      />
+    )
+  }
+
   return (
     <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
       <Box
@@ -292,9 +406,11 @@ export function Tasks() {
       >
         <Box sx={{ fontSize: 13, fontWeight: 600 }}>Tasks</Box>
         <Box sx={{ fontSize: 11, color: C.muted }}>
-          {rows.length.toLocaleString()} tasks from {(data?.lines ?? 0).toLocaleString()} lines carrying a task id
+          {search.trim() ? rows.length.toLocaleString() + ' of ' + all.length.toLocaleString() : all.length.toLocaleString()}
+          {' '}tasks from {(data?.lines ?? 0).toLocaleString()} lines carrying a task id
         </Box>
         <Box sx={{ flex: 1 }} />
+        <SearchBox value={search} onChange={setSearch} count={rows.length} />
         <TimeRangeSelector />
       </Box>
 
@@ -342,7 +458,7 @@ export function Tasks() {
                   <Box
                     component="tr"
                     key={task.taskId}
-                    onClick={() => patchFilters({ query: 'task:' + task.taskId })}
+                    onClick={() => setOpenTaskId(task.taskId)}
                     sx={{ cursor: 'pointer', '&:hover': { background: C.raised } }}
                   >
                     <Cell color={C.error}>
@@ -376,18 +492,31 @@ export function Tasks() {
             <Box component="tbody">
               {rows.length === 0 ? (
                 <EmptyRow cols={12}>
-                  No line in this range carried a task id. Set one as a dimension —{' '}
-                  <code>log.child(dims={'{'}&quot;task_id&quot;: job.id{'}'})</code> in Python, or{' '}
-                  <code>log.child({'{'} dims: {'{'} task_id: job.id {'}'} {'}'})</code> in the Node client — and
-                  every line of that job appears here as one row.
+                  {search.trim() ? (
+                    // Two different situations, and telling someone to configure their
+                    // client when they have simply mistyped a filter is worse than useless.
+                    <>
+                      No task matches <b>{search.trim()}</b>, out of {all.length.toLocaleString()} in this
+                      range. The filter wants every term to match, so fewer words find more.
+                    </>
+                  ) : (
+                    <>
+                      No line in this range carried a task id. Set one as a dimension —{' '}
+                      <code>logerhub.task(job.id)</code> in Python, or{' '}
+                      <code>log.task(job.id)</code> in the Node client — and every line of that job appears
+                      here as one row.
+                    </>
+                  )}
                 </EmptyRow>
               ) : (
                 rows.map((task) => (
                   <Box
                     component="tr"
                     key={task.taskId}
-                    // Every line of this one job, which is the whole point of the page.
-                    onClick={() => patchFilters({ query: 'task:' + task.taskId })}
+                    // Every line of this one job, in place. Handing the explorer a filter
+                    // and navigating away was the old behaviour, and it lost the task:
+                    // its summary, its outcome, its next run, and the way back here.
+                    onClick={() => setOpenTaskId(task.taskId)}
                     sx={{ cursor: 'pointer', '&:hover': { background: C.raised } }}
                   >
                     <Cell color={task.errors ? C.error : C.text}>
