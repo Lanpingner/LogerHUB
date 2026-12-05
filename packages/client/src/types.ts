@@ -108,7 +108,8 @@ export interface LogOptions {
   meta?: Record<string, unknown>
   /**
    * Marks the entry as a structured record: `request` from the Express middleware, `mcp` from
-   * the MCP capture. Honoured by `log()` only, so the level methods never produce one. `log()`
+   * the MCP capture, `ws` from the WebSocket instrumentation. Honoured by `log()` only, so
+   * the level methods never produce one. `log()`
    * honours it from any caller by design (a pino/winston adapter needs it), so usage counts
    * derived from a kind trust the application not to forge one.
    */
@@ -319,6 +320,16 @@ export interface Logger {
    */
   instrumentWs(server: WebSocketServerLike, opts?: WsOptions): () => void
   /**
+   * Records one WebSocket connection this process *dialled*: open, close, error and
+   * optionally each frame, the same entries `instrumentWs` writes for a connection it
+   * accepted, with `role: 'client'` telling the two apart.
+   *
+   * Pass the socket as soon as you have it. One already open is handled — its open entry
+   * is written immediately, because `open` does not fire twice and a close with no open
+   * would be unbalanced.
+   */
+  instrumentWsClient(socket: WebSocketLike, opts?: WsClientOptions): () => void
+  /**
    * Times `fn` and attributes the elapsed time to `name` in the current request's
    * `meta.http.timings`, wherever in the call stack it runs: no request object is needed.
    * Returns `fn`'s own value (a promise stays a promise). Repeated names add up.
@@ -370,6 +381,29 @@ export interface WsOptions {
   captureIp?: boolean
   /** Trusted proxy hops when reading `x-forwarded-for` for `captureIp`. Default 0. */
   trustProxyHops?: number
+}
+
+/**
+ * For a socket this process dialled, where there is no incoming request to resolve
+ * anything from: the dimensions and the id are values rather than functions.
+ */
+export interface WsClientOptions {
+  /** Dimensions for every entry from this connection. */
+  dims?: Record<string, string>
+  /** As on the server side: `none` (default), `meta`, or `payload`. */
+  messages?: 'none' | 'meta' | 'payload'
+  /** Cap on a captured payload. Default 2048. */
+  maxPayloadBytes?: number
+  /** Show the connection in the terminal's in-flight block while it is open. */
+  pending?: boolean
+  /** Reuse an id your application already assigned. */
+  connectionId?: string
+  /**
+   * A label for the connection, used where the server side uses the request path. Defaults
+   * to the socket's own `url` reduced to host and path — never the query string, which is a
+   * common place to put a token.
+   */
+  url?: string
 }
 
 /** The low-level surface a pino or winston adapter writes through. */

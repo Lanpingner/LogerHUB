@@ -34,14 +34,25 @@ export interface LokiPushOptions {
   sourceIp?: string
 }
 
-/** Per entry kind, the `meta.<kind>` fields promoted into Loki's structured
+/** Per entry kind, the `meta.<section>` fields promoted into Loki's structured
  *  metadata. Promotion is what makes a field server-side filterable, so this
  *  table is the other half of `FIELDS` in the query language: `tool:` works
- *  because `tool` is here. `duration_ms` is deliberately the same name under
- *  both kinds — that is what lets `duration:>500` span them. */
-const METADATA_FROM_META = {
-  http: ['method', 'route', 'status', 'duration_ms', 'request_id'],
+ *  because `tool` is here. The sections are the ones `META_SECTION` names, and a
+ *  test asserts every kind has an entry — a kind promoted nowhere is a kind whose
+ *  fields are findable in the live view and nowhere else. */
+export const METADATA_FROM_META = {
+  // `path` was missing here until the ws work added the coverage test below, which means
+  // `path:/orders` compiled to a metadata filter on a field no request line carried and
+  // therefore matched nothing at all in the explorer. High cardinality is fine in
+  // structured metadata — unlike a stream label, it creates no streams — so the only cost
+  // is bytes per line. `route` stays the one to group by.
+  http: ['method', 'route', 'path', 'status', 'duration_ms', 'request_id'],
   mcp: ['tool', 'role', 'call_id', 'duration_ms', 'ok'],
+  // `path`, `role` and `duration_ms` repeat names used above, deliberately and for the
+  // same reason: one `path:`, `role:` or `duration:` term should reach a request, a tool
+  // call and a socket rather than three near-identical field names doing it separately.
+  // `payload` and `reason` are absent — free text, unbounded, and no use as a filter.
+  ws: ['event', 'role', 'connection_id', 'path', 'direction', 'code', 'duration_ms'],
 } as const
 
 function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string): Record<string, string> {

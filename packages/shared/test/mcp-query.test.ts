@@ -1,5 +1,5 @@
 import { compile, matches, parse, suggest, type Candidate } from '../src/query.ts'
-import { KINDS } from '../src/protocol.ts'
+import { KINDS, META_SECTION, META_SECTIONS } from '../src/protocol.ts'
 
 /** `tool:` and `kind:` are what make MCP traffic findable. Both have to work in
  *  two places that share nothing but this module: compiled to LogQL for stored
@@ -23,8 +23,19 @@ function mcpCandidate(over: Partial<Candidate> = {}): Candidate {
 const q = (s: string) => parse(s).query
 
 describe('the kinds a log entry may declare', () => {
-  test('are exactly request and mcp', () => {
-    expect([...KINDS]).toEqual(['request', 'mcp'])
+  test('are exactly request, mcp and ws', () => {
+    // A closed set on purpose: the client's union, the gateway's validation and the
+    // console's renderers all derive from it, so this pin is what makes adding a kind a
+    // deliberate act rather than something that half-lands.
+    expect([...KINDS]).toEqual(['request', 'mcp', 'ws'])
+  })
+
+  test('every kind names the meta section its structured fields live under', () => {
+    // The gateway's promotion table and the live view's field reader both derive from
+    // this mapping; a kind missing from it would be searchable in neither.
+    expect(KINDS.every((k) => typeof META_SECTION[k] === 'string' && META_SECTION[k] !== '')).toBe(true)
+    expect(META_SECTION.request).toBe('http') // predates kinds, and reads better than meta.request
+    expect([...META_SECTIONS].sort()).toEqual(['http', 'mcp', 'ws'])
   })
 })
 
@@ -79,6 +90,76 @@ describe('matching a live MCP row', () => {
 
 describe('autocomplete', () => {
   test('offers the known kinds', () => {
-    expect(suggest('kind:', 5, { services: [], envs: [] }).map((s) => s.label)).toEqual(['request', 'mcp'])
+    expect(suggest('kind:', 5, { services: [], envs: [] }).map((s) => s.label)).toEqual(['request', 'mcp', 'ws'])
+  })
+})
+
+/** The same two-places rule the MCP fields are held to: a WebSocket field has to work
+ *  compiled to LogQL for stored lines and evaluated in-process for the live stream, or it
+ *  works in the explorer and silently does nothing in the live view. */
+function wsCandidate(over: Partial<Candidate> = {}): Candidate {
+  return {
+    service: 'realtime',
+    env: 'prod',
+    level: 'info',
+    msg: 'WS close /feed',
+    dims: {},
+    meta: {
+      kind: 'ws',
+      ws: {
+        event: 'close',
+        role: 'server',
+        connection_id: 'c0ffee12',
+        path: '/feed',
+        code: 1006,
+        duration_ms: 42_000,
+        direction: undefined,
+      },
+    },
+    ...over,
+  }
+}
+
+describe('WebSocket query fields', () => {
+  test('kind, event, connection, code, role and direction all compile to LogQL', () => {
+    expect(compile(parse('kind:ws').query).logql).toContain('| kind = "ws"')
+    expect(compile(parse('event:close').query).logql).toContain('| event = "close"')
+    expect(compile(parse('connection:c0ffee12').query).logql).toContain('| connection_id = "c0ffee12"')
+    expect(compile(parse('role:server').query).logql).toContain('| role = "server"')
+    expect(compile(parse('direction:out').query).logql).toContain('| direction = "out"')
+    // Numeric, so it compiles as a comparison rather than a quoted match.
+    expect(compile(parse('code:>=4000').query).logql).toContain('| code >= 4000')
+    expect(compile(parse('code:1006').query).logql).toContain('| code == 1006')
+  })
+
+  test('the same fields match a live row in-process', () => {
+    const row = wsCandidate()
+    for (const q of ['kind:ws', 'event:close', 'connection:c0ffee12', 'code:1006', 'code:>=1000', 'role:server', 'path:/feed']) {
+      expect(matches(row, parse(q).query)).toBe(true)
+    }
+    for (const q of ['event:open', 'code:1000', 'code:<1000', 'role:client', 'kind:mcp']) {
+      expect(matches(row, parse(q).query)).toBe(false)
+    }
+  })
+
+  test('duration spans ws as it spans http and mcp', () => {
+    // The reason duration_ms is deliberately the same field name under every kind.
+    expect(matches(wsCandidate(), parse('duration:>1000').query)).toBe(true)
+  })
+
+  test('a ws field does not match an entry of another kind that lacks it', () => {
+    const http: Candidate = {
+      service: 'api', env: 'prod', level: 'info', msg: 'GET /x 200', dims: {},
+      meta: { kind: 'request', http: { method: 'GET', route: '/x', status: 200 } },
+    }
+    expect(matches(http, parse('event:close').query)).toBe(false)
+    expect(matches(http, parse('direction:in').query)).toBe(false)
+  })
+
+  test('autocomplete offers the close codes and the directions', () => {
+    const codes = suggest('code:', 5, { services: [], envs: [] }).map((s) => s.label)
+    expect(codes).toContain('1006') // the abnormal close, which is what people hunt for
+    expect(suggest('direction:', 10, { services: [], envs: [] }).map((s) => s.label)).toEqual(['in', 'out'])
+    expect(suggest('event:', 6, { services: [], envs: [] }).map((s) => s.label)).toEqual(['open', 'message', 'close', 'error'])
   })
 })

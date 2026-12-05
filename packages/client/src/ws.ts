@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { redactBody, truncateJson } from './redact'
 import type { ConsoleView } from './console'
-import type { Logger, WebSocketLike, WebSocketServerLike, WsOptions } from './types'
+import type { Logger, WebSocketLike, WebSocketServerLike, WsClientOptions, WsOptions } from './types'
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 2048
 
@@ -59,6 +59,154 @@ function payloadOf(data: unknown, maxBytes: number): unknown {
   }
 }
 
+/** What one instrumented socket needs to know about itself, whichever end it is. */
+interface SocketContext {
+  id: string
+  path: string
+  /** `server` for a connection this process accepted, `client` for one it dialled. The same
+   *  word, meaning the same thing, as `meta.mcp.role`: did we serve it or did we make it. */
+  role: 'server' | 'client'
+  ip?: string
+  dims?: Record<string, string>
+  messages: 'none' | 'meta' | 'payload'
+  maxBytes: number
+  pending: boolean
+  view?: ConsoleView
+  /** Already open when we attached, so there is no `open` event left to hear. */
+  alreadyOpen?: boolean
+}
+
+/**
+ * Every per-socket listener, for both ends.
+ *
+ * Shared rather than written twice because an inbound and an outbound socket differ in
+ * exactly two things — where the identity comes from, and which role they are — and in
+ * nothing about what is worth recording. Two copies would have drifted the first time one
+ * side gained a field.
+ *
+ * Nothing here may break the socket: every foreign call is guarded, the application's own
+ * listeners are never replaced, and `send` always reaches the original.
+ */
+function attachSocket(logger: Logger, socket: WebSocketLike, ctx: SocketContext): void {
+  const { dims, id, messages, maxBytes, path, role, view } = ctx
+  const openedAt = Date.now()
+  let sent = 0
+  let received = 0
+  let closed = false
+
+  const base = (event: string): Record<string, unknown> => {
+    const ws: Record<string, unknown> = { event, role, connection_id: id, path }
+    if (ctx.ip !== undefined) ws.ip = ctx.ip
+    return ws
+  }
+
+  const emit = (level: string, event: string, msg: string, extra?: Record<string, unknown>): void => {
+    logger.log(level, msg, { kind: 'ws', dims, meta: { ws: { ...base(event), ...extra } } })
+  }
+
+  if (ctx.pending && view !== undefined) {
+    try {
+      view.pendingAdd({ id, method: 'WS', url: path, ip: ctx.ip, startedAt: openedAt })
+    } catch {
+      // Only costs the in-flight line.
+    }
+  }
+
+  const logOpen = (): void => emit('info', 'open', `WS open ${path}`)
+
+  // A socket we dialled may already be open by the time it is handed to us, and `open`
+  // does not fire twice. Without this the close entry would have no open to balance it.
+  if (ctx.alreadyOpen === true) logOpen()
+  else socket.on('open', (() => {
+    try {
+      logOpen()
+    } catch {
+      // Never break the application's own open handler.
+    }
+  }) as (...args: never[]) => void)
+
+  socket.on('message', ((data: unknown, isBinary: unknown) => {
+    try {
+      received++
+      if (messages === 'none') return
+      const extra: Record<string, unknown> = { direction: 'in', bytes: sizeOf(data), binary: isBinary === true }
+      if (messages === 'payload' && isBinary !== true) {
+        const payload = payloadOf(data, maxBytes)
+        if (payload !== undefined) extra.payload = payload
+      }
+      emit('debug', 'message', `WS message ${path}`, extra)
+    } catch {
+      // Never break the application's own message handler.
+    }
+  }) as (...args: never[]) => void)
+
+  socket.on('close', ((code: unknown, reason: unknown) => {
+    try {
+      if (closed) return
+      closed = true
+      if (ctx.pending && view !== undefined) {
+        try {
+          view.pendingRemove(id)
+        } catch {
+          // Leaves a stale in-flight line at worst.
+        }
+      }
+      const extra: Record<string, unknown> = {
+        duration_ms: Date.now() - openedAt,
+        code: typeof code === 'number' ? code : undefined,
+        messages_in: received,
+        messages_out: sent,
+      }
+      const text = reasonText(reason)
+      if (text !== undefined) extra.reason = text
+      emit('info', 'close', `WS close ${path}`, extra)
+    } catch {
+      // Nothing left to protect; the socket is gone.
+    }
+  }) as (...args: never[]) => void)
+
+  socket.on('error', ((err: unknown) => {
+    try {
+      logger.log('error', `WS error ${path}`, {
+        kind: 'ws',
+        dims,
+        meta: {
+          ws: { ...base('error'), duration_ms: Date.now() - openedAt },
+          error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+        },
+      })
+    } catch {
+      // An error while logging an error stops here.
+    }
+  }) as (...args: never[]) => void)
+
+  // Outbound frames are counted by wrapping `send`, the only way to see them: `ws` emits
+  // no event for a message this process sends. The original is always called, and a
+  // failure to count never stops the send.
+  if (messages !== 'none' && typeof socket.send === 'function') {
+    const original = socket.send as (...a: unknown[]) => unknown
+    ;(socket as { send: unknown }).send = function (this: unknown, ...args: unknown[]) {
+      try {
+        sent++
+        const extra: Record<string, unknown> = { direction: 'out', bytes: sizeOf(args[0]) }
+        if (messages === 'payload') {
+          const payload = payloadOf(args[0], maxBytes)
+          if (payload !== undefined) extra.payload = payload
+        }
+        emit('debug', 'message', `WS message ${path}`, extra)
+      } catch {
+        // Counting is best effort; the frame still goes out.
+      }
+      return original.apply(this, args)
+    }
+  }
+}
+
+/** The payload cap, shared by both entry points. */
+function resolveMaxBytes(v: unknown): number {
+  return typeof v === 'number' && v >= 1 ? Math.floor(v) : DEFAULT_MAX_PAYLOAD_BYTES
+}
+
 /**
  * One entry per connection, close and error, and optionally per message. Modelled on the
  * HTTP middleware: nothing here may break the socket, so every foreign call is guarded and
@@ -75,10 +223,7 @@ export function createWsInstrumentation(
   view?: ConsoleView,
 ): () => void {
   const messages = opts.messages ?? 'none'
-  const maxBytes =
-    typeof opts.maxPayloadBytes === 'number' && opts.maxPayloadBytes >= 1
-      ? Math.floor(opts.maxPayloadBytes)
-      : DEFAULT_MAX_PAYLOAD_BYTES
+  const maxBytes = resolveMaxBytes(opts.maxPayloadBytes)
 
   const onConnection = (socket: WebSocketLike, req: IncomingMessage): void => {
     try {
@@ -103,109 +248,20 @@ export function createWsInstrumentation(
     } catch {
       // A throwing predicate means "not ignored": an unlogged connection is worse.
     }
-
-    const id = resolveId(req)
-    const path = (req.url ?? '').split('?')[0]
-    const ip = opts.captureIp === true ? callerIp(req, opts.trustProxyHops ?? 0) : undefined
-    const dims = resolveDims(req)
-    const openedAt = Date.now()
-    let sent = 0
-    let received = 0
-    let closed = false
-
-    const base = (event: string): Record<string, unknown> => {
-      const ws: Record<string, unknown> = { event, connection_id: id, path }
-      if (ip !== undefined) ws.ip = ip
-      return ws
-    }
-
-    if (opts.pending === true && view !== undefined) {
-      try {
-        view.pendingAdd({ id, method: 'WS', url: path, ip, startedAt: openedAt })
-      } catch {
-        // Only costs the in-flight line.
-      }
-    }
-
-    logger.log('info', `WS open ${path}`, { dims, meta: { ws: base('open') } })
-
-    socket.on('message', ((data: unknown, isBinary: unknown) => {
-      try {
-        received++
-        if (messages === 'none') return
-        const ws = base('message')
-        ws.direction = 'in'
-        ws.bytes = sizeOf(data)
-        ws.binary = isBinary === true
-        if (messages === 'payload' && isBinary !== true) {
-          const payload = payloadOf(data, maxBytes)
-          if (payload !== undefined) ws.payload = payload
-        }
-        logger.log('debug', `WS message ${path}`, { dims, meta: { ws } })
-      } catch {
-        // Never break the application's own message handler.
-      }
-    }) as (...args: never[]) => void)
-
-    socket.on('close', ((code: unknown, reason: unknown) => {
-      try {
-        if (closed) return
-        closed = true
-        if (opts.pending === true && view !== undefined) {
-          try {
-            view.pendingRemove(id)
-          } catch {
-            // Leaves a stale in-flight line at worst.
-          }
-        }
-        const ws = base('close')
-        ws.duration_ms = Date.now() - openedAt
-        ws.code = typeof code === 'number' ? code : undefined
-        const text = reasonText(reason)
-        if (text !== undefined) ws.reason = text
-        ws.messages_in = received
-        ws.messages_out = sent
-        logger.log('info', `WS close ${path}`, { dims, meta: { ws } })
-      } catch {
-        // Nothing left to protect; the socket is gone.
-      }
-    }) as (...args: never[]) => void)
-
-    socket.on('error', ((err: unknown) => {
-      try {
-        const ws = base('error')
-        ws.duration_ms = Date.now() - openedAt
-        logger.log('error', `WS error ${path}`, {
-          dims,
-          meta: { ws, error: err instanceof Error ? (err.stack ?? err.message) : String(err) },
-        })
-      } catch {
-        // An error while logging an error stops here.
-      }
-    }) as (...args: never[]) => void)
-
-    // Outbound frames are counted by wrapping `send`, the only way to see them: `ws`
-    // emits no event for a message the server sends. The original is always called,
-    // and a failure to count never stops the send.
-    if (messages !== 'none' && typeof socket.send === 'function') {
-      const original = socket.send as (...a: unknown[]) => unknown
-      ;(socket as { send: unknown }).send = function (this: unknown, ...args: unknown[]) {
-        try {
-          sent++
-          const ws = base('message')
-          ws.direction = 'out'
-          ws.bytes = sizeOf(args[0])
-          if (messages === 'payload') {
-            const payload = payloadOf(args[0], maxBytes)
-            if (payload !== undefined) ws.payload = payload
-          }
-          logger.log('debug', `WS message ${path}`, { dims, meta: { ws } })
-        } catch {
-          // Counting is best effort; the frame still goes out.
-        }
-        return original.apply(this, args)
-      }
-    }
+    attachSocket(logger, socket, {
+      id: resolveId(req),
+      path: (req.url ?? '').split('?')[0],
+      role: 'server',
+      ip: opts.captureIp === true ? callerIp(req, opts.trustProxyHops ?? 0) : undefined,
+      dims: resolveDims(req),
+      messages,
+      maxBytes,
+      pending: opts.pending === true,
+      view,
+      // A `connection` event means the handshake is done: there is no `open` to wait for
+      // on this end, so the open entry is written now.
+      alreadyOpen: true,
+    })
   }
 
   function resolveId(req: IncomingMessage): string {
@@ -237,4 +293,60 @@ function reasonText(reason: unknown): string | undefined {
     return s === '' ? undefined : s
   }
   return undefined
+}
+
+/**
+ * One socket this process dialled, rather than a server's worth of sockets it accepted.
+ *
+ * The other half of the picture: `createWsInstrumentation` sees connections *to* this
+ * service, and a service that consumes a WebSocket — a market feed, another service's
+ * event stream, a gateway it ships logs to — had no record of that connection at all.
+ * The entries are the same shape, down to the field names, with `role: 'client'`
+ * distinguishing them; `role:` and `direction:` are what keep the two ends apart in a
+ * query.
+ *
+ * There is no `req` to resolve from on this end, so the dimensions and the id are values
+ * rather than functions of a request. Returns a function that removes nothing: a client
+ * socket is instrumented for its whole life, and detaching mid-connection would lose the
+ * close entry that balances the open one. It exists so both entry points can be called
+ * the same way.
+ */
+export function createWsClientInstrumentation(
+  logger: Logger,
+  socket: WebSocketLike,
+  opts: WsClientOptions = {},
+  view?: ConsoleView,
+): () => void {
+  try {
+    attachSocket(logger, socket, {
+      id: typeof opts.connectionId === 'string' && opts.connectionId !== '' ? opts.connectionId.slice(0, 128) : shortId(),
+      path: resolveClientPath(socket, opts.url),
+      role: 'client',
+      dims: opts.dims,
+      messages: opts.messages ?? 'none',
+      maxBytes: resolveMaxBytes(opts.maxPayloadBytes),
+      pending: opts.pending === true,
+      view,
+      // `open` has already fired if the socket is connected, and it does not fire twice.
+      // readyState 1 is OPEN in every WebSocket implementation; anything else (CONNECTING,
+      // CLOSING, CLOSED) either still has its open event coming or never will.
+      alreadyOpen: (socket as { readyState?: unknown }).readyState === 1,
+    })
+  } catch {
+    // A connection must survive our failure to log it.
+  }
+  return () => {}
+}
+
+/** The path, for grouping: the caller's label, else the socket's own url, else unknown. */
+function resolveClientPath(socket: WebSocketLike, url?: string): string {
+  const raw = typeof url === 'string' && url !== '' ? url : (socket as { url?: unknown }).url
+  if (typeof raw !== 'string' || raw === '') return 'unknown'
+  // Host and path, never the query: a WebSocket url is a common place for a token.
+  try {
+    const u = new URL(raw)
+    return u.host + u.pathname
+  } catch {
+    return raw.split('?')[0]
+  }
 }

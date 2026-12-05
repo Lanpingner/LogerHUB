@@ -7,7 +7,18 @@ import { createHmac, scryptSync } from 'node:crypto'
 import { rmSync, mkdirSync, existsSync, cpSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import { createLogger } from './packages/client/dist/index.mjs'
+
+// `ws` is the client package's dependency, not the repo root's, so it is resolved the way
+// the client itself resolves it rather than from here. A hardcoded ./packages/client/
+// node_modules path would work today and break the first time the workspace is hoisted
+// differently, and adding ws to the root manifest would mean a dependency that exists only
+// for this harness — and two lockfiles to keep in step for it.
+// `require('ws')` yields the WebSocket class itself, with the server hanging off it as a
+// property — not a module namespace with a `default`.
+const WebSocket = createRequire(resolve('./packages/client/package.json'))('ws')
+const WebSocketServer = WebSocket.WebSocketServer
 
 /** A port the OS says is free right now. Hardcoded ports made this harness
  *  unrunnable whenever an earlier run left a server behind — and worse, an
@@ -134,8 +145,23 @@ const loki = createServer((req, res) => {
       }))
       return
     }
-    // Serve back what was pushed, so Search has something real to render.
-    const result = pushed.flatMap((p) => p.streams)
+    // Serve back what was pushed, filtered by the label filters the query language
+    // compiles to. Honouring them matters more than it sounds: `compile()` turns
+    // `path:/x` into `| path = "/x"`, which real Loki evaluates against stream labels
+    // and structured metadata only. A field the gateway does not promote therefore
+    // matches NOTHING, and returning everything regardless hid exactly that bug for
+    // `path:` until a unit test found it. A harness that ignores filters cannot.
+    //
+    // Only quoted equality is handled, which is what non-numeric terms compile to:
+    // `|= "text"` has no field name so it does not match here, and a numeric
+    // comparison (`| code == 1006`) is unquoted and left alone.
+    const metaFilters = [...rqQuery.matchAll(/\|\s*([a-z_][a-z0-9_]*)\s*=\s*"([^"]*)"/g)].map((m) => [m[1], m[2]])
+    const keeps = (st, value) =>
+      metaFilters.every(([k, v]) => (st.stream[k] ?? value[2]?.[k] ?? '') === v)
+    const result = pushed
+      .flatMap((p) => p.streams)
+      .map((st) => ({ stream: st.stream, values: st.values.filter((value) => keeps(st, value)) }))
+      .filter((st) => st.values.length > 0)
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ status: 'success', data: { resultType: 'streams', result } }))
     return
@@ -269,7 +295,9 @@ for (const [company, user, n] of [['acme', 'u_1', 6], ['globex', 'u_7', 3]]) {
     log.log('info', 'GET /v1/users 200', {
       kind: 'request',
       dims: { company_id: company, user_id: user, api_key_id: 'k_live' },
-      meta: { http: { method: 'GET', route: '/v1/users', status: 200, duration_ms: 20 + i } },
+      // `path` as well as `route`: the real middleware always sends both, and without it
+      // this harness could not notice a path term matching nothing.
+      meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 200, duration_ms: 20 + i } },
     })
   }
 }
@@ -279,12 +307,47 @@ log.error('card declined', { dims: { company_id: 'acme', user_id: 'u_1' }, meta:
 // would have called both of them successes.
 log.log('info', 'GET /v1/users 404', {
   kind: 'request', dims: { company_id: 'acme', user_id: 'u_1' },
-  meta: { http: { method: 'GET', route: '/v1/users', status: 404, duration_ms: 3 } },
+  meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 404, duration_ms: 3 } },
 })
 log.log('info', 'GET /v1/users 500', {
   kind: 'request', dims: { company_id: 'acme', user_id: 'u_1' },
-  meta: { http: { method: 'GET', route: '/v1/users', status: 500, duration_ms: 9 } },
+  meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 500, duration_ms: 9 } },
 })
+// A real WebSocket server, instrumented by the real client, with a real connection
+// opened and closed through it: the only way to check that the whole ws path works —
+// client instrumentation, the ws kind, the gateway's promotion, and the console's query.
+const wsHttp = createServer()
+const wss = new WebSocketServer({ server: wsHttp })
+await new Promise((resolve) => wsHttp.listen(0, '127.0.0.1', resolve))
+log.instrumentWs(wss, { messages: 'meta', resolveDims: () => ({ company_id: 'acme' }) })
+await new Promise((resolve, reject) => {
+  const socket = new WebSocket('ws://127.0.0.1:' + wsHttp.address().port + '/feed')
+  socket.on('error', reject)
+  socket.on('open', () => {
+    socket.send('hello from verify')
+    setTimeout(() => socket.close(4001, 'verified'), 50)
+  })
+  socket.on('close', () => resolve())
+})
+// And one connection dialled outwards, which is the other half of the picture. To a
+// SEPARATE server: dialling the instrumented one would have the server side log the same
+// socket as well, so the run would carry three connections where it means to carry two —
+// and the first version of this did exactly that.
+const upHttp = createServer()
+const upWss = new WebSocketServer({ server: upHttp })
+await new Promise((resolve_) => upHttp.listen(0, '127.0.0.1', resolve_))
+await new Promise((resolve_, reject) => {
+  const out = new WebSocket('ws://127.0.0.1:' + upHttp.address().port + '/upstream')
+  out.on('error', reject)
+  log.instrumentWsClient(out, { url: 'upstream.verify/feed' })
+  out.on('open', () => out.close(1000, 'done'))
+  out.on('close', () => resolve_())
+})
+wss.close()
+upWss.close()
+await new Promise((resolve_) => wsHttp.close(resolve_))
+await new Promise((resolve_) => upHttp.close(resolve_))
+
 await log.flush()
 await until(() => pushed.length > 0, 'loki push')
 console.log('client pushed ' + pushed.flatMap((p) => p.streams).length + ' streams')
@@ -339,6 +402,7 @@ await page('/explorer', ['Log Explorer'])
 await page('/live', ['Live Console'])
 await page('/endpoints', ['API Endpoints'])
 await page('/mcp', ['MCP Tools'])
+await page('/websockets', ['WebSockets'])
 await page('/environments', ['Environments'])
 await page('/instances', ['Instances'])
 await page('/services', ['Services'])
@@ -365,13 +429,77 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
   return missing
 })
 
+/* Every line this harness pushes, by where it came from. Named because three separate
+ * assertions pin it, and a bare 12 told the next reader nothing about what would change
+ * it — the WebSocket work added five lines and broke all three at once.
+ *   9 requests + 1 error + 1 404 + 1 500               = 12 http
+ *   open + one frame + close on the accepted socket     =  3 ws
+ *   open + close on the dialled socket                  =  2 ws */
+const HTTP_LINES = 12
+const WS_LINES = 5
+const TOTAL_LINES = HTTP_LINES + WS_LINES
+
+// The whole WebSocket path, end to end: the client instrumented a real server and a
+// real outbound socket, the gateway promoted the ws fields, and the query language's
+// terms now actually select on them — the fake Loki above honours the label filters, so
+// a term on a field the gateway failed to promote would come back empty here.
+await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:ws'), (b) => {
+  const rows = b.rows ?? []
+  const missing = []
+  if (rows.length === 0) return ['no kind:ws rows at all']
+  if (rows.some((r) => r.kind !== 'ws')) missing.push('kind:ws returned a row of another kind')
+
+  const open = rows.find((r) => r.wsEvent === 'open' && r.wsRole === 'server')
+  const close = rows.find((r) => r.wsEvent === 'close' && r.wsRole === 'server')
+  const frame = rows.find((r) => r.wsEvent === 'message')
+  const dialled = rows.find((r) => r.wsRole === 'client')
+
+  if (!open) missing.push('no server-side open entry')
+  if (!close) missing.push('no server-side close entry')
+  if (!frame) missing.push('no frame entry')
+  if (!dialled) missing.push('no client-side (dialled) entry')
+
+  if (open && open.path !== '/feed') missing.push('open path=' + open.path + ', wanted /feed')
+  if (open && !open.connectionId) missing.push('open carries no connection id')
+  if (close && close.closeCode !== 4001) missing.push('close code=' + close.closeCode + ', wanted 4001')
+  if (close && close.closeReason !== 'verified') missing.push('close reason=' + close.closeReason)
+  if (close && close.messagesIn !== 1) missing.push('messages_in=' + close.messagesIn + ', wanted 1')
+  if (close && close.duration == null) missing.push('close carries no duration')
+  if (frame && frame.direction !== 'in') missing.push('frame direction=' + frame.direction)
+  if (frame && frame.bytes !== 17) missing.push('frame bytes=' + frame.bytes + ', wanted 17')
+  if (open && close && open.connectionId !== close.connectionId) {
+    missing.push('open and close carry different connection ids')
+  }
+  // The url label, with the query string it never had, is what the dialled side records.
+  if (dialled && dialled.path !== 'upstream.verify/feed') missing.push('dialled path=' + dialled.path)
+  // resolveDims reached the entries, which is how a socket is attributed to a tenant.
+  if (open && open.company !== 'acme') missing.push('open company=' + open.company + ', wanted acme')
+  return missing
+})
+
+// The term and the promotion have to agree, which is the failure mode a unit test cannot
+// see: `connection:` compiles to a metadata filter, so this returns rows only if the
+// gateway promoted connection_id under the ws section.
+await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:ws event:close'), (b) => {
+  const rows = b.rows ?? []
+  if (rows.length === 0) return ['event:close selected nothing']
+  return rows.every((r) => r.wsEvent === 'close') ? [] : ['event:close returned a non-close entry']
+})
+
+// And the field that was silently matching nothing before this change.
+await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('path:/v1/users'), (b) => {
+  const rows = b.rows ?? []
+  if (rows.length === 0) return ['path:/v1/users selected nothing — is path promoted for http?']
+  return rows.every((r) => r.path === '/v1/users') ? [] : ['path: returned a row with another path']
+})
+
 // Exact per-environment counts, straight from Loki rather than a sample.
 await api('/api/environments?range=24h', (b) => {
   const prod = (b.rows ?? []).find((r) => r.env === 'prod')
   if (!prod) return ['no prod environment']
   const missing = []
   // 12 lines went in: 11 requests and one error-level line.
-  if (prod.lines !== 12) missing.push('prod lines=' + prod.lines + ', wanted 12')
+  if (prod.lines !== TOTAL_LINES) missing.push('prod lines=' + prod.lines + ', wanted ' + TOTAL_LINES)
   if (prod.errors !== 1) missing.push('prod errors=' + prod.errors + ', wanted 1')
   if (!prod.services.some((s) => s.service === 'public-api')) missing.push('public-api not listed under prod')
   return missing
@@ -384,7 +512,7 @@ await api('/api/services?range=24h', (b) => {
   const row = (b.rows ?? []).find((r) => r.service === 'public-api' && r.env === 'prod')
   if (!row) return ['no public-api/prod row']
   const missing = []
-  if (row.lines !== 12) missing.push('lines=' + row.lines + ', wanted 12')
+  if (row.lines !== TOTAL_LINES) missing.push('lines=' + row.lines + ', wanted ' + TOTAL_LINES)
   if (row.errors !== 1) missing.push('errors=' + row.errors + ', wanted 1')
   if (row.instances !== 1) missing.push('instances=' + row.instances + ', wanted 1')
   return missing
@@ -394,7 +522,7 @@ await api('/api/instances?range=24h', (b) => {
   const rows = b.rows ?? []
   if (rows.length !== 1) return ['wanted exactly one instance, got ' + rows.length]
   const missing = []
-  if (rows[0].lines !== 12) missing.push('lines=' + rows[0].lines + ', wanted 12')
+  if (rows[0].lines !== TOTAL_LINES) missing.push('lines=' + rows[0].lines + ', wanted ' + TOTAL_LINES)
   if (rows[0].service !== 'public-api') missing.push('service=' + rows[0].service)
   // It reported moments ago, so it must not be flagged quiet.
   if (rows[0].quietForMs == null) missing.push('no last-seen')
@@ -414,6 +542,9 @@ await api('/api/overview?range=24h', (b) => {
   // The level-based counter still sees exactly one error, which is what makes
   // the point: these are two different measurements of two different things.
   if (b.errors !== 1) missing.push('errors=' + b.errors + ', wanted 1')
+  // Two sockets were opened: one accepted, one dialled. Counted at ingest from the open
+  // entries, so this is exact rather than a count of the ws lines (of which there are more).
+  if (b.wsConnections !== 2) missing.push('wsConnections=' + b.wsConnections + ', wanted 2')
   return missing
 })
 

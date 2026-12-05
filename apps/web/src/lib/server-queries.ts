@@ -10,8 +10,8 @@ export interface LogRow {
   application: string
   service: string
   env: string
-  /** Which structured kind this entry declared, when it declared one: `request`
-   *  or `mcp`. The inspector reads it to decide what it is looking at. */
+  /** Which structured kind this entry declared, when it declared one: `request`,
+   *  `mcp` or `ws`. The inspector reads it to decide what it is looking at. */
   kind?: string
   method?: string
   path?: string
@@ -34,6 +34,19 @@ export interface LogRow {
   mcpServer?: string
   callId?: string
   ok?: boolean
+  /** WebSocket fields. Present only on a `kind: 'ws'` row. `duration` above is
+   *  shared with HTTP and MCP, and on a `close` entry it is how long the socket
+   *  was open; `path` and `role` are shared too, which is what lets one `path:`
+   *  or `role:` term reach every kind. */
+  wsEvent?: string
+  wsRole?: string
+  connectionId?: string
+  direction?: string
+  closeCode?: number
+  closeReason?: string
+  messagesIn?: number
+  messagesOut?: number
+  bytes?: number
   msg: string
   payload: Record<string, unknown> | null
 }
@@ -63,6 +76,7 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
   }
   const http = (payload?.http ?? {}) as Record<string, unknown>
   const mcp = (payload?.mcp ?? {}) as Record<string, unknown>
+  const ws = (payload?.ws ?? {}) as Record<string, unknown>
   const dims = (payload?.dims ?? {}) as Record<string, string>
   const pick = (key: string) => meta[key] ?? dims[key]
   return {
@@ -76,10 +90,11 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     service: meta.service ?? stream.service ?? 'unknown',
     env: stream.env ?? '',
     method: meta.method ?? (http.method as string | undefined),
-    path: (http.path as string | undefined) ?? meta.path,
+    // `ws.path` last so a socket's path reads in the same column as a request's.
+    path: (http.path as string | undefined) ?? meta.path ?? (ws.path as string | undefined),
     route: meta.route ?? (http.route as string | undefined),
     status: num(meta.status ?? http.status),
-    duration: num(meta.duration_ms ?? http.duration_ms ?? mcp.duration_ms),
+    duration: num(meta.duration_ms ?? http.duration_ms ?? mcp.duration_ms ?? ws.duration_ms),
     tool: meta.tool ?? (mcp.tool as string | undefined),
     mcpRole: meta.role ?? (mcp.role as string | undefined),
     mcpServer: mcp.server as string | undefined,
@@ -87,6 +102,19 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     // `ok` is a string in metadata and a boolean in the line; neither may be
     // read as "succeeded" when it is simply absent.
     ok: meta.ok !== undefined ? meta.ok === 'true' : typeof mcp.ok === 'boolean' ? mcp.ok : undefined,
+    wsEvent: meta.event ?? (ws.event as string | undefined),
+    // `role` is promoted under both mcp and ws, so read it from this row's own section
+    // rather than from metadata, which cannot say which kind wrote it.
+    wsRole: ws.role as string | undefined,
+    connectionId: meta.connection_id ?? (ws.connection_id as string | undefined),
+    direction: meta.direction ?? (ws.direction as string | undefined),
+    closeCode: num(meta.code ?? ws.code),
+    closeReason: ws.reason as string | undefined,
+    messagesIn: num(ws.messages_in),
+    messagesOut: num(ws.messages_out),
+    // The frame's size on a ws message, or the response body's on a request: both are
+    // "how many bytes did this line move", which is what the column means.
+    bytes: num(ws.bytes ?? (http.res as Record<string, unknown> | undefined)?.bytes),
     company: pick('company_id'),
     user: pick('user_id'),
     apiKey: pick('api_key_id'),
@@ -285,6 +313,10 @@ export interface Overview {
   errors: number
   bytes: number
   applications: number
+  /** WebSocket connections opened in the range, counted at ingest rather than
+   *  sampled: a socket that opened and is still open is counted, which a sample
+   *  of recent lines cannot do. */
+  wsConnections: number
   buckets: Bucket[]
   byApplication: { name: string; requests: number; errors: number }[]
   topClients: { name: string; requests: number; errors: number }[]
@@ -334,6 +366,7 @@ export function overview(minutes: number): Overview {
     errors,
     bytes,
     applications: byApp.length,
+    wsConnections: byApp.reduce((a, r) => a + r.wsConnections, 0),
     buckets,
     byApplication: byApp.map((r) => ({ name: r.label, requests: r.requests || r.lines, errors: r.errors })),
     topClients: clients.slice(0, 12).map((r) => ({ name: r.label, requests: r.requests || r.lines, errors: r.errors })),

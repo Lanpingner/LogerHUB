@@ -12,6 +12,11 @@ export interface RollupRow {
    *  reading "requests" means HTTP, and folding tool calls in would silently
    *  change what every existing chart and bill is counting. */
   mcp_calls: number
+  /** WebSocket connections *opened*, not ws lines. One long-lived socket is one
+   *  connection however many frames crossed it, which is the number an operator
+   *  means by "connections"; the frames are lines and counted as lines. Apart
+   *  from requests for the same reason mcp_calls is. */
+  ws_connections: number
   classified: number
   client_errors: number
   server_errors: number
@@ -34,6 +39,10 @@ export function rollupRows(
     const bytes = Buffer.byteLength(e.msg) + (e.meta ? Buffer.byteLength(JSON.stringify(e.meta)) : 0)
     const isRequest = e.kind === 'request' ? 1 : 0
     const isMcp = e.kind === 'mcp' ? 1 : 0
+    // `open` only. Counting every ws line would count frames, and counting
+    // `close` would miss every socket still open when the range ended.
+    const wsEvent = e.kind === 'ws' ? (e.meta?.ws as { event?: unknown } | undefined)?.event : undefined
+    const isWsOpen = wsEvent === 'open' ? 1 : 0
     const isError = e.level === 'error' || e.level === 'fatal' ? 1 : 0
     // The HTTP status, when the entry is a request that carried one. A string
     // status is not counted: it would make the denominator claim a
@@ -52,7 +61,7 @@ export function rollupRows(
       let row = acc.get(key)
       if (!row) {
         row = {
-          hour, depth, dims, lines: 0, bytes: 0, requests: 0, mcp_calls: 0,
+          hour, depth, dims, lines: 0, bytes: 0, requests: 0, mcp_calls: 0, ws_connections: 0,
           classified: 0, client_errors: 0, server_errors: 0, errors: 0,
         }
         acc.set(key, row)
@@ -61,6 +70,7 @@ export function rollupRows(
       row.bytes += bytes
       row.requests += isRequest
       row.mcp_calls += isMcp
+      row.ws_connections += isWsOpen
       row.classified += classified
       row.client_errors += clientError
       row.server_errors += serverError

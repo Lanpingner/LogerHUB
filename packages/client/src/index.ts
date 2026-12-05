@@ -27,6 +27,7 @@ export type {
   SpoolConfig,
   WebSocketLike,
   WebSocketServerLike,
+  WsClientOptions,
   WsOptions,
 } from './types'
 export type { Kind, Level, LogEntry } from '@logguber/shared'
