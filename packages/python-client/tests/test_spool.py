@@ -186,3 +186,44 @@ class TestConcurrency:
             t.join()
         assert len(seen) == len(set(seen)) == 200
         s.close()
+
+
+class TestOnDiskPermissions:
+    """The spool holds log bodies: messages, and the dims naming the customer and user.
+
+    Redaction removes credentials on the way in and nothing else, so the file is still
+    data someone chose to send to a private gateway. Writing it 0644 into /var/lib hands
+    every local account a copy — which is not what a library that advertises careful
+    handling should do by default.
+    """
+
+    def test_the_database_is_not_readable_by_other_users(self, tmp_path):
+        import stat
+
+        target = tmp_path / "spool-dir"
+        s = open_spool(str(target))
+        s.push(batch("b1"))
+        s.close()
+        mode = (target / "spool.db").stat().st_mode
+        assert not mode & stat.S_IROTH, "world-readable"
+        assert not mode & stat.S_IRGRP, "group-readable"
+
+    def test_the_directory_is_not_listable_by_other_users(self, tmp_path):
+        import stat
+
+        target = tmp_path / "spool-dir"
+        s = open_spool(str(target))
+        s.close()
+        mode = target.stat().st_mode
+        assert not mode & (stat.S_IROTH | stat.S_IXOTH)
+        assert not mode & (stat.S_IRGRP | stat.S_IXGRP)
+
+    def test_an_existing_loose_directory_is_tightened(self, tmp_path):
+        # Upgrading a client should fix a spool that was created wide open, not leave it.
+        import stat
+
+        target = tmp_path / "loose"
+        target.mkdir(mode=0o755)
+        s = open_spool(str(target))
+        s.close()
+        assert not target.stat().st_mode & stat.S_IROTH
