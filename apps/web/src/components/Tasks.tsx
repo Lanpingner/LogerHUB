@@ -368,6 +368,12 @@ export function Tasks() {
       <TaskDetail
         taskId={openTaskId}
         onBack={() => setOpenTaskId(null)}
+        // The row's own labels and bounds, which is the difference between querying one
+        // stream for a minute and every stream for the whole range.
+        service={openTask?.services.length === 1 ? openTask.services[0] : undefined}
+        env={openTask?.env}
+        startedAt={openTask?.startedAt}
+        endedAt={openTask?.endedAt}
         summary={
           openTask ? (
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, fontSize: 11, color: C.muted }}>

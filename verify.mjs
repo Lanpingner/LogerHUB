@@ -742,6 +742,24 @@ await api('/api/tasks?range=24h&limit=5000', (b) => {
   return missing
 })
 
+// A task's own lines are fetched with the stream and the window narrowed to that job,
+// because the obvious query — every stream over the whole range — made clicking a task
+// take seconds against real data. The assertion is on the compiled LogQL: a selector that
+// names the service is the whole difference, and it is invisible in the results.
+await api(
+  '/api/search?limit=1000&service=public-api&start=' + (Date.now() - 3600_000) +
+    '&end=' + Date.now() + '&q=' + encodeURIComponent('task:nightly-import'),
+  (b) => {
+    const missing = []
+    if (!b.logql || !b.logql.includes('service="public-api"')) {
+      missing.push('the selector did not name the service: ' + b.logql)
+    }
+    if (b.logql && b.logql.includes('service=~".+"')) missing.push('the selector still matches every stream')
+    if ((b.rows ?? []).length === 0) missing.push('the narrowed query returned nothing')
+    return missing
+  },
+)
+
 // Exact per-environment counts, straight from Loki rather than a sample.
 await api('/api/environments?range=24h', (b) => {
   const prod = (b.rows ?? []).find((r) => r.env === 'prod')

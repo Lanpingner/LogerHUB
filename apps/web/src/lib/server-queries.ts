@@ -150,9 +150,12 @@ async function fetchLines(
   logql: string,
   minutes: number,
   limit: number,
+  window?: { startMs: number; endMs: number },
 ): Promise<{ rows: LogRow[]; error?: string }> {
-  const end = Date.now() * 1e6
-  const start = (Date.now() - minutes * 60_000) * 1e6
+  // An explicit window beats the named range. Loki reads every chunk the selector covers
+  // inside it, so the range is not a display preference — it is most of the cost.
+  const end = (window ? window.endMs : Date.now()) * 1e6
+  const start = (window ? window.startMs : Date.now() - minutes * 60_000) * 1e6
   const url =
     LOKI + '/loki/api/v1/query_range?query=' + encodeURIComponent(logql) +
     '&start=' + start + '&end=' + end +
@@ -183,6 +186,9 @@ export async function searchLogs(opts: {
   service?: string
   env?: string
   level?: string
+  /** Exact bounds, overriding `minutes`. See `fetchLines`. */
+  startMs?: number
+  endMs?: number
 }): Promise<SearchOutcome> {
   const started = Date.now()
   const { query, issues } = parse(opts.q)
@@ -190,7 +196,11 @@ export async function searchLogs(opts: {
   if (issues.length) {
     return { rows: [], logql, issues, error: issues[0].message, tookMs: Date.now() - started }
   }
-  const { rows, error } = await fetchLines(logql, opts.minutes, opts.limit ?? 500)
+  const window =
+    opts.startMs !== undefined && opts.endMs !== undefined
+      ? { startMs: opts.startMs, endMs: opts.endMs }
+      : undefined
+  const { rows, error } = await fetchLines(logql, opts.minutes, opts.limit ?? 500, window)
   return { rows, logql, issues: [], error, tookMs: Date.now() - started }
 }
 
