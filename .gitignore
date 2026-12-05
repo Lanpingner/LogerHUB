@@ -17,3 +17,6 @@ apps/web/.next/
 
 # Self-signed certificates: private keys never belong in a public repo.
 deploy/certs/
+
+# Python client dev environments, created with `uv venv`.
+packages/python-client/.venv*/
