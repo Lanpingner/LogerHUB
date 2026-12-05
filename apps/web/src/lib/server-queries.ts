@@ -224,6 +224,37 @@ export interface TaskRow {
   components: string[]
   /** The worst level any line reached, for one-glance triage. */
   worstLevel: string
+  /**
+   * How the job ended.
+   *
+   * `failed` and `ok` mean a line *said so* — `meta.task.ok`, or `status`/`result`. Only
+   * the job knows whether it succeeded, and most workers report it at info level, so
+   * reading levels instead would call a job that logged "Finished with result 1" a
+   * success. That exact substitution was already made and fixed once in this project, for
+   * HTTP: the old success rate used log level and counted a 500 logged at info as a win.
+   *
+   * `errored` is the fallback: nothing was declared, but a line was logged at error or
+   * fatal. `unknown` means neither — and stays `unknown` rather than becoming `ok`,
+   * because a job that never reported has not succeeded, it has only not complained.
+   */
+  outcome: 'ok' | 'failed' | 'errored' | 'unknown'
+  /** Whatever the job called its result — `0`, `1`, `"skipped"`. Shown verbatim. */
+  result?: string
+  /** The job's own measure of how long it took, when it reported one. Preferred over the
+   *  gap between its first and last line, which is only a bound on it. */
+  reportedMs?: number
+  /**
+   * The exception a line under this task carried, if one did — the newest, since a job
+   * that throws twice has usually failed for the second reason.
+   *
+   * Why it is worth a field of its own: a row that says "failed" sends you to the lines
+   * to find out why, and the answer is almost always an exception type and message that
+   * would have fitted in the row. Both clients already record it the same way
+   * (`meta.error`), so this is reading what is there rather than asking for anything new.
+   */
+  exception?: { type?: string; message?: string }
+  /** Lines under this task that carried an exception. More than one is itself a signal. */
+  exceptions: number
   /** The newest line's message: for a finished job, usually its outcome. */
   lastMessage: string
   company?: string
@@ -261,6 +292,8 @@ export async function tasks(
         warnings: 0,
         components: [],
         worstLevel: 'debug',
+        outcome: 'unknown',
+        exceptions: 0,
         // Rows arrive newest first, so the first one seen is the last one logged.
         lastMessage: row.msg,
         company: row.company,
@@ -274,6 +307,47 @@ export async function tasks(
     task.startedAt = Math.min(task.startedAt, row.ts)
     task.endedAt = Math.max(task.endedAt, row.ts)
     if (row.level === 'error' || row.level === 'fatal') task.errors += 1
+    // A declared outcome, from whichever line carried one. Rows arrive newest first, so
+    // the first declaration seen is the last one made — which is the one that counts when
+    // a job reports twice.
+    // Whatever the clients record an exception as. The Python handler and `log.exception`
+    // write `meta.error = {type, message, stack}`; the middleware has used `err` and
+    // `exception` historically, and the ws instrumentation writes a bare string.
+    const thrown = (row.payload?.error ?? row.payload?.err ?? row.payload?.exception) as unknown
+    if (thrown !== undefined && thrown !== null) {
+      task.exceptions += 1
+      if (task.exception === undefined) {
+        if (typeof thrown === 'string') {
+          // A stack as one string: its first line is the type and message.
+          const first = thrown.split('\n', 1)[0] ?? thrown
+          task.exception = { message: first.slice(0, 300) }
+        } else if (typeof thrown === 'object') {
+          const o = thrown as Record<string, unknown>
+          const type = o.type ?? o.name
+          const message = o.message
+          task.exception = {
+            type: typeof type === 'string' ? type : undefined,
+            message: typeof message === 'string' ? message.slice(0, 300) : undefined,
+          }
+        }
+      }
+    }
+
+    const declared = (row.payload?.task ?? undefined) as Record<string, unknown> | undefined
+    if (declared !== undefined && task.outcome === 'unknown') {
+      const ok = declared.ok
+      const status = typeof declared.status === 'string' ? declared.status.toLowerCase() : undefined
+      if (typeof ok === 'boolean') task.outcome = ok ? 'ok' : 'failed'
+      else if (status === 'ok' || status === 'success' || status === 'succeeded') task.outcome = 'ok'
+      else if (status !== undefined) task.outcome = 'failed'
+      if (declared.result !== undefined && declared.result !== null && task.result === undefined) {
+        task.result = String(declared.result)
+      }
+      const reported = Number(declared.duration_ms)
+      if (Number.isFinite(reported) && reported >= 0 && task.reportedMs === undefined) {
+        task.reportedMs = reported
+      }
+    }
     if (row.level === 'warn') task.warnings += 1
     if (LEVEL_ORDER.indexOf(row.level) > LEVEL_ORDER.indexOf(task.worstLevel)) task.worstLevel = row.level
     if (row.service) task.serviceSet.add(row.service)
@@ -288,7 +362,17 @@ export async function tasks(
   const rows: TaskRow[] = [...byTask.values()]
     .map(({ componentSet, serviceSet, ...task }) => ({
       ...task,
-      durationMs: task.endedAt - task.startedAt,
+      // The job's own measure wins. The gap between its first and last line is only a
+      // bound on the truth: lines outside the window, and work done before the first
+      // line, are both invisible to it.
+      durationMs: task.reportedMs ?? task.endedAt - task.startedAt,
+      // Nothing declared, but something was logged loudly, or something threw. Named apart
+      // from `failed` so the page can say which question it answered — a job can log an
+      // exception, catch it, retry and finish fine, so this is not a declaration.
+      outcome:
+        task.outcome === 'unknown' && (task.errors > 0 || task.exceptions > 0)
+          ? ('errored' as const)
+          : task.outcome,
       components: [...componentSet].sort(),
       services: [...serviceSet].sort(),
     }))

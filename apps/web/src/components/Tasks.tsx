@@ -24,6 +24,11 @@ interface TaskRow {
   components: string[]
   worstLevel: string
   lastMessage: string
+  outcome: 'ok' | 'failed' | 'errored' | 'unknown'
+  result?: string
+  reportedMs?: number
+  exception?: { type?: string; message?: string }
+  exceptions: number
   company?: string
   instance?: string
 }
@@ -59,6 +64,84 @@ const clock = (ms: number): string =>
   new Date(ms).toLocaleTimeString(undefined, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
 const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
+
+/** How the job ended, and how we know.
+ *
+ *  The distinction the column exists to make. **failed** and **ok** mean a line said so.
+ *  **errored** means nothing said so but something was logged at error level — a weaker
+ *  claim, because a job can log an error and recover, or fail quietly at info level.
+ *  **unknown** stays unknown: a job that never reported has not succeeded, it has only
+ *  not complained, and colouring that green would be the page making something up. */
+const OUTCOME: Record<TaskRow['outcome'], { label: string; tone: string; why: string }> = {
+  failed: {
+    label: 'failed',
+    tone: C.error,
+    why: 'The job reported failing — meta.task.ok was false, or it set a status or result saying so.',
+  },
+  ok: {
+    label: 'ok',
+    tone: C.success,
+    why: 'The job reported succeeding.',
+  },
+  errored: {
+    label: 'errored',
+    tone: C.warning,
+    why:
+      'The job reported no outcome, but a line was logged at error level or carried an exception. Weaker than ' +
+      'a declared failure: a job can throw, catch, retry and finish fine. Send meta.task.ok to say what ' +
+      'actually happened.',
+  },
+  unknown: {
+    label: '—',
+    tone: C.muted,
+    why:
+      'The job reported no outcome and logged nothing above a warning. That is not the same as success: it ' +
+      'has only not complained. Send meta.task.ok on the finish line to make this definite.',
+  },
+}
+
+function Outcome({ task }: { task: TaskRow }) {
+  const info = OUTCOME[task.outcome]
+  return (
+    <Tooltip title={info.why} placement="top">
+      <Box component="span" sx={{ color: info.tone, cursor: 'help', whiteSpace: 'nowrap' }}>
+        {info.label}
+        {task.result !== undefined ? (
+          <Box component="span" sx={{ color: C.muted }}> ({task.result})</Box>
+        ) : null}
+      </Box>
+    </Tooltip>
+  )
+}
+
+/** The reason, when a line under the task carried one.
+ *
+ *  A row that says "failed" and nothing else sends you to the lines to find out why, and
+ *  the answer is nearly always an exception type and message that would have fitted in
+ *  the row. Both clients already record it as `meta.error`, so this reads what is there. */
+function Reason({ task }: { task: TaskRow }) {
+  if (task.exception === undefined) return <>{task.lastMessage}</>
+  const { type, message } = task.exception
+  const tail = task.exceptions > 1 ? ` (+${task.exceptions - 1} more)` : ''
+  return (
+    <Tooltip title={(type ? type + ': ' : '') + (message ?? '') + (tail ? ' — ' + task.exceptions + ' lines threw' : '')}>
+      <Box component="span" sx={{ cursor: 'help' }}>
+        {type ? (
+          <Box component="span" sx={{ color: C.error }}>
+            {type}
+          </Box>
+        ) : null}
+        {type && message ? ': ' : ''}
+        {message}
+        {tail ? (
+          <Box component="span" sx={{ color: C.muted }}>
+            {tail}
+          </Box>
+        ) : null}
+      </Box>
+    </Tooltip>
+  )
+}
 
 /** A time, with the full date and milliseconds a hover away.
  *
@@ -99,19 +182,33 @@ export function Tasks() {
 
   const summary = useMemo(() => {
     let failed = 0
-    let warned = 0
+    let errored = 0
+    let ok = 0
+    let unknown = 0
     let lines = 0
     let slowest = 0
+    let threw = 0
     for (const task of rows) {
-      if (task.errors > 0) failed++
-      else if (task.warnings > 0) warned++
+      if (task.exceptions > 0) threw++
+      if (task.outcome === 'failed') failed++
+      else if (task.outcome === 'errored') errored++
+      else if (task.outcome === 'ok') ok++
+      else unknown++
       lines += task.lines
       slowest = Math.max(slowest, task.durationMs)
     }
-    return { failed, warned, lines, slowest, clean: rows.length - failed - warned }
+    return { failed, errored, ok, unknown, lines, slowest, threw }
   }, [rows])
 
-  const failures = useMemo(() => rows.filter((t) => t.errors > 0), [rows])
+  // Declared failures first, then the ones that only logged loudly: the first group is
+  // what the job said about itself, which is the stronger claim.
+  const failures = useMemo(
+    () =>
+      rows
+        .filter((t) => t.outcome === 'failed' || t.outcome === 'errored')
+        .sort((a, b) => (a.outcome === b.outcome ? b.endedAt - a.endedAt : a.outcome === 'failed' ? -1 : 1)),
+    [rows],
+  )
 
   useEffect(() => {
     publish({ matching: rows.length, tookMs: data?.tookMs, connection: 'live' })
@@ -150,9 +247,11 @@ export function Tasks() {
           <Box sx={{ display: 'flex', gap: 4, flexWrap: 'wrap', fontSize: 11.5 }}>
             {[
               { label: 'Tasks', text: rows.length.toLocaleString(), tone: C.text, hint: 'Distinct task ids seen in this range.' },
-              { label: 'Failed', text: summary.failed.toLocaleString(), tone: summary.failed ? C.error : C.text2, hint: 'At least one error or fatal line under the task.' },
-              { label: 'With warnings', text: summary.warned.toLocaleString(), tone: summary.warned ? C.warning : C.text2, hint: 'No errors, but at least one warning.' },
-              { label: 'Clean', text: summary.clean.toLocaleString(), tone: C.success, hint: 'Nothing above info level.' },
+              { label: 'Failed', text: summary.failed.toLocaleString(), tone: summary.failed ? C.error : C.text2, hint: 'The job reported failing. The number worth alerting on, because the job itself said so.' },
+              { label: 'Errored', text: summary.errored.toLocaleString(), tone: summary.errored ? C.warning : C.text2, hint: 'No outcome reported, but an error-level line was logged or something threw. A weaker claim: a job can throw, catch, retry and finish fine.' },
+              { label: 'Threw', text: summary.threw.toLocaleString(), tone: summary.threw ? C.error : C.text2, hint: 'Tasks with at least one line carrying an exception. The Why column shows its type and message.' },
+              { label: 'Succeeded', text: summary.ok.toLocaleString(), tone: summary.ok ? C.success : C.text2, hint: 'The job reported succeeding.' },
+              { label: 'Said nothing', text: summary.unknown.toLocaleString(), tone: C.muted, hint: 'No outcome reported and nothing above a warning. Not the same as success — send meta.task.ok to make it definite.' },
               { label: 'Longest', text: duration(summary.slowest), tone: C.text2, hint: 'First to last logged line of a single task.' },
               { label: 'Lines', text: summary.lines.toLocaleString(), tone: C.text2, hint: 'Lines belonging to a task. Lines with no task id are not counted.' },
             ].map((m) => (
@@ -167,9 +266,14 @@ export function Tasks() {
         </Panel>
 
         {failures.length > 0 ? (
-          <Panel title="Failed tasks" hint={failures.length + ' with an error'} flush minHeight={0}>
+          <Panel
+            title="Failed tasks"
+            hint={summary.failed + ' reported failing, ' + summary.errored + ' logged an error'}
+            flush
+            minHeight={0}
+          >
             <Box component="table" sx={{ width: '100%', borderCollapse: 'collapse' }}>
-              <TableHead cols={['Task', 'Service', 'Ended', 'Errors', 'Last line']} rightFrom={3} />
+              <TableHead cols={['Task', 'Service', 'Ended', 'Outcome', 'Why']} rightFrom={3} />
               <Box component="tbody">
                 {failures.slice(0, 20).map((task) => (
                   <Box
@@ -187,10 +291,12 @@ export function Tasks() {
                     <Cell>
                       <Stamp ms={task.endedAt} />
                     </Cell>
-                    <Cell right color={C.error}>
-                      {task.errors}
+                    <Cell right>
+                      <Outcome task={task} />
                     </Cell>
-                    <Cell color={C.text2}>{task.lastMessage}</Cell>
+                    <Cell color={C.text2}>
+                      <Reason task={task} />
+                    </Cell>
                   </Box>
                 ))}
               </Box>
@@ -201,12 +307,12 @@ export function Tasks() {
         <Panel title="Tasks" hint={rows.length + ' in this range'} flush minHeight={360}>
           <Box component="table" sx={{ width: '100%', borderCollapse: 'collapse' }}>
             <TableHead
-              cols={['Task', 'Service', 'Started', 'Ended', 'Duration', 'Lines', 'Warn', 'Err', 'Components', 'Last line']}
+              cols={['Task', 'Service', 'Started', 'Ended', 'Duration', 'Outcome', 'Lines', 'Warn', 'Err', 'Components', 'Last line']}
               rightFrom={4}
             />
             <Box component="tbody">
               {rows.length === 0 ? (
-                <EmptyRow cols={10}>
+                <EmptyRow cols={11}>
                   No line in this range carried a task id. Set one as a dimension —{' '}
                   <code>log.child(dims={'{'}&quot;task_id&quot;: job.id{'}'})</code> in Python, or{' '}
                   <code>log.child({'{'} dims: {'{'} task_id: job.id {'}'} {'}'})</code> in the Node client — and
@@ -249,8 +355,19 @@ export function Tasks() {
                     <Cell color={C.text2}>
                       <Stamp ms={task.endedAt} />
                     </Cell>
-                    <Cell right color={C.text}>
-                      {duration(task.durationMs)}
+                    <Cell right color={task.reportedMs !== undefined ? C.text : C.text2}>
+                      <Tooltip
+                        title={
+                          task.reportedMs !== undefined
+                            ? "The job's own measure, from meta.task.duration_ms."
+                            : 'The gap between its first and last logged line — a bound, not a measurement. Send meta.task.duration_ms for the real figure.'
+                        }
+                      >
+                        <Box component="span" sx={{ cursor: 'help' }}>{duration(task.durationMs)}</Box>
+                      </Tooltip>
+                    </Cell>
+                    <Cell right>
+                      <Outcome task={task} />
                     </Cell>
                     <Cell right>{task.lines.toLocaleString()}</Cell>
                     <Cell right color={task.warnings ? C.warning : C.muted}>
@@ -276,7 +393,9 @@ export function Tasks() {
                         </Tooltip>
                       )}
                     </Cell>
-                    <Cell color={LEVEL_COLOR[task.worstLevel] ?? C.text2}>{task.lastMessage}</Cell>
+                    <Cell color={LEVEL_COLOR[task.worstLevel] ?? C.text2}>
+                      <Reason task={task} />
+                    </Cell>
                   </Box>
                 ))
               )}
@@ -288,6 +407,30 @@ export function Tasks() {
             <b>Ended</b> are the first and last line <i>logged</i> under the id — for a worker that logs a start
             and a finish those are the job's own bounds, and for one that does not they are bounds on it. A task
             still running shows its latest line as its end. Click any row for every line of that job.
+            <br />
+            <b>Outcome</b> is what the job said about itself:{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              meta.task.ok
+            </Box>
+            , or a{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              status
+            </Box>{' '}
+            or{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              result
+            </Box>
+            . Without one, a task that logged an error reads <i>errored</i> and everything else reads “said
+            nothing” — deliberately not “succeeded”, because a job that never reported has only not complained.
+            Most workers log their outcome at info level, where reading log levels instead would call “Finished
+            with result 1” a success.
+            <br />
+            <b>Why</b> is the exception a line under the task carried — its type and message, from{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              meta.error
+            </Box>
+            , which both clients already write for a logged exception. Where none was recorded it falls back to
+            the task's last line.
           </Box>
         </Panel>
       </Box>

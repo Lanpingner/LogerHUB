@@ -327,6 +327,53 @@ Two things make a task row much more useful:
 - **Put the outcome in `meta`, not only in the message.** `meta: { result: 0 }` on the
   finish line makes "which jobs failed" a query rather than a read.
 
+### Saying whether a task failed
+
+The Tasks page shows an outcome per job, and only the job can say what it was. Put it on
+the finish line:
+
+```js
+const job = log.child({ dims: { task_id: String(workItemId) } })
+job.info('Starting work item', { meta: { param: 3557898 } })
+// ...
+job.info(`Finished Task ${workItemId} with result ${result}`, {
+  meta: { task: { ok: result === 0, result, duration_ms: elapsed } },
+})
+```
+
+| Field | |
+|---|---|
+| `ok` | `true`/`false`. The one that decides the column. |
+| `result` | Whatever your worker calls it — `0`, `1`, `'skipped'`. Shown beside the outcome. |
+| `status` | A string alternative to `ok`; `ok`/`success`/`succeeded` read as success, anything else as failure. |
+| `duration_ms` | The job's own measure, preferred over the gap between its first and last line. |
+
+**Not log level.** A worker that logs `Finished Task 10464854 with result 1` at info level
+has failed, and inferring the outcome from levels would call it a success — the same
+substitution this project already made and fixed for HTTP, where the old success rate
+counted a 500 logged at info as a win. Without a declared outcome a task reads *errored*
+if any line was error-level and *“said nothing”* otherwise, never *succeeded*.
+
+`ok:false` finds every job that reported failing, and works for MCP tool calls too.
+
+### Showing why it failed
+
+Log the exception and its type and message appear on the task row, instead of the row
+sending you to the lines to find them:
+
+```js
+try {
+  await uploadAvailability(propertyId)
+} catch (e) {
+  job.error('Upload Availability failed', { meta: { error: { type: e.name, message: e.message, stack: e.stack } } })
+  job.info('Finished Task', { meta: { task: { ok: false, result: 1 } } })
+}
+```
+
+The Tasks page reads `meta.error` into its **Why** column. A logged exception alone marks
+the task *errored*, not failed — a job can throw, catch, retry and finish fine — so pair
+it with `meta.task.ok`: the outcome says what happened, the exception says why.
+
 ## Instance identity
 
 Every entry carries an `instance` dimension, so "which replica?" is answerable without
