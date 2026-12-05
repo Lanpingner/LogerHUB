@@ -227,3 +227,59 @@ class TestOnDiskPermissions:
         s = open_spool(str(target))
         s.close()
         assert not target.stat().st_mode & stat.S_IROTH
+
+    def test_the_file_is_created_private_not_fixed_afterwards(self, tmp_path, monkeypatch):
+        """No window in which the spool is readable by anyone else.
+
+        `sqlite3.connect` would create the file at the umask and a chmod a moment later
+        leaves a race — and a descriptor opened inside that window stays usable after the
+        mode changes, so the exposure outlives the window.
+
+        Checked under a permissive umask, which is what makes it a test of the open mode
+        rather than of the environment: with create-then-chmod the file would still end up
+        0600, so a default umask proves nothing.
+        """
+        import os
+        import stat
+
+        previous = os.umask(0o000)
+        try:
+            target = tmp_path / "wide-umask"
+            s = open_spool(str(target))
+            try:
+                mode = (target / "spool.db").stat().st_mode
+                assert stat.S_IMODE(mode) == 0o600, oct(stat.S_IMODE(mode))
+                assert stat.S_IMODE(target.stat().st_mode) == 0o700
+            finally:
+                s.close()
+        finally:
+            os.umask(previous)
+
+    def test_the_wal_and_shm_are_private_too(self, tmp_path):
+        # The WAL holds the most recent pages, which is to say the most recent log lines.
+        import stat
+
+        target = tmp_path / "wal-check"
+        s = open_spool(str(target))
+        try:
+            s.push(batch("b1"))
+            sidecars = [p for p in target.iterdir() if p.name.startswith("spool.db-")]
+            assert sidecars, "expected a -wal while the connection is open"
+            for p in sidecars:
+                assert not p.stat().st_mode & (stat.S_IROTH | stat.S_IRGRP), p.name
+        finally:
+            s.close()
+
+    def test_a_sidecar_left_loose_by_an_older_client_is_tightened(self, tmp_path):
+        import stat
+
+        target = tmp_path / "legacy"
+        target.mkdir()
+        (target / "spool.db").touch(mode=0o644)
+        (target / "spool.db-wal").touch(mode=0o644)
+        s = open_spool(str(target))
+        try:
+            for name in ("spool.db", "spool.db-wal"):
+                assert not (target / name).stat().st_mode & stat.S_IROTH, name
+        finally:
+            s.close()

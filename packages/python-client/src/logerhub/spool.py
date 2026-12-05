@@ -241,23 +241,59 @@ class Spool:
                 pass
 
 
-def _restrict(directory: str, path: str, report: Callable[[Exception], None]) -> None:
-    """Make the spool readable only by the user that owns it.
+def _create_private(directory: str, path: str, report: Callable[[Exception], None]) -> None:
+    """Make the spool exist, owned by this user and readable by nobody else.
 
-    This file holds log bodies — messages, and the dimensions that say which customer and
-    which user a line was about. They were redacted on the way in, which removes
-    credentials and not the rest; a library that promises its data is handled carefully and
-    then writes it 0644 into /var/lib has handed every local account a copy.
+    The file holds log bodies — messages, and the dimensions naming which customer and
+    which user a line was about. Redaction removed credentials on the way in and nothing
+    else, so this is the data someone chose to send to a private gateway.
 
-    Set explicitly rather than left to the umask, because the umask is the deployment's and
-    is usually 022. Applied after the connection is opened so the file exists; SQLite gives
-    its WAL and shared-memory files the same mode as the database, so they follow.
+    Created at the right mode rather than fixed afterwards. `sqlite3.connect` would create
+    it with the deployment's umask — 0644 on a normal host — and a chmod a moment later
+    leaves a window in which any local process can open it. A descriptor opened once an
+    attacker holds stays usable after the mode changes, so the window is not the whole
+    exposure: it is the start of an unbounded one.
 
-    Best effort: a filesystem that does not do Unix modes is not a reason to refuse to log.
+    `os.makedirs(mode=…)` is applied to directories it creates and is still filtered by the
+    umask, so the explicit chmod stays for the pre-existing case and for the umask.
     """
-    for target, mode in ((directory, 0o700), (path, 0o600)):
+    # Deliberately unguarded: a directory that cannot be made is the one failure here that
+    # should abandon the spool, and `open_spool` already reports what it catches. Reporting
+    # here as well told the operator about it twice.
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        # O_CREAT with a mode is atomic: the file never exists at any other permission.
+        # No O_EXCL — a spool from the last run is the normal case and must be reused.
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+    except Exception as e:  # pragma: no cover - platform dependent
+        report(e)
+
+
+def _restrict(directory: str, path: str, report: Callable[[Exception], None]) -> None:
+    """Tighten the spool and its sidecars, for anything that already existed.
+
+    Covers two cases `_create_private` cannot: a directory or database left loose by an
+    older version of this client, and SQLite's `-wal` and `-shm` files. SQLite gives those
+    the database's mode when it creates them, so with the database already 0600 they are
+    born correct — but a pair left over from a previous run with looser permissions would
+    otherwise keep them, and the WAL holds the most recent pages, which is to say the most
+    recent log lines.
+
+    Best effort: a filesystem without Unix modes is not a reason to refuse to log.
+    """
+    targets = (
+        (directory, 0o700),
+        (path, 0o600),
+        (path + "-wal", 0o600),
+        (path + "-shm", 0o600),
+    )
+    for target, mode in targets:
         try:
             os.chmod(target, mode)
+        except FileNotFoundError:
+            # A sidecar only exists while a WAL is live. Absent is the common case.
+            pass
         except Exception as e:  # pragma: no cover - platform dependent
             report(e)
 
@@ -286,8 +322,11 @@ def open_spool(
     path = os.path.join(directory, "spool.db")
     for attempt in (1, 2):
         try:
-            os.makedirs(directory, exist_ok=True)
+            _create_private(directory, path, report)
             db = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
+            # Before the WAL pragma, deliberately: SQLite copies the database's mode onto
+            # the -wal and -shm files it then creates, so tightening first means they are
+            # born private rather than fixed afterwards.
             _restrict(directory, path, report)
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("PRAGMA synchronous = NORMAL")
