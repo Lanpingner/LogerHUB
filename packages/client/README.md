@@ -365,8 +365,10 @@ can only be ours, and is checked first.
 
 ## Choosing what reaches the gateway
 
-Separate from the console, and heavier: **a line below this threshold is gone.** Not
-printed somewhere else, not in the archive.
+Separate from the console, and heavier. It does **not** suppress local output — the
+console is written first and this filter runs after, so the two compose. What it means is
+that a line below the threshold is never stored, with no second copy anywhere to go back
+to.
 
 ```js
 createLogger({ /* ... */, level: 'info' })   // or level: 6

@@ -269,10 +269,12 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
   // First, so an explicit `dims.instance` overrides the resolved one: the
   // caller naming its own instance is more informative than a hostname.
   const instance = resolveInstance(opts.instance)
-  /* What reaches the gateway. Unlike the console threshold, a line below this is *gone* —
-   * not printed somewhere else, not in the archive. Hence the default of undefined,
-   * meaning send everything: a logging client should not quietly decide what is not worth
-   * keeping. `opts.level` beats the environment. */
+  /* What reaches the gateway, and only that: the console is written first and this runs
+   * after, so a debug console with `level: 'info'` keeps the terminal verbose while the
+   * archive stays clean. A line below the threshold is simply never stored, with no second
+   * copy anywhere — hence the default of undefined, meaning send everything, because a
+   * logging client should not quietly decide what is not worth keeping. `opts.level` beats
+   * the environment. */
   const sendThreshold = opts.level !== undefined ? parseLevel(opts.level) : sendLevelFromEnv()
 
   const baseDims = mergeDims(

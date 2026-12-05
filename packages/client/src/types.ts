@@ -89,14 +89,20 @@ export interface LoggerOptions {
    */
   instance?: string | false
   /**
-   * The lowest level that reaches the gateway. A line below it is **gone** — not printed
-   * somewhere else, not in the archive — which is why the default is to send everything:
-   * a logging client should not quietly decide what is not worth keeping.
+   * The lowest level that reaches the **gateway**.
+   *
+   * It does not touch the local console. The console is written first and this filter
+   * runs after, so the two compose rather than fight: `console: { level: 'debug' }` with
+   * `level: 'info'` gives a verbose terminal and an info-and-above archive.
+   *
+   * What it does mean is that a line below the threshold is never stored, and there is no
+   * second copy anywhere to go back to. Hence the default of sending everything — a
+   * logging client should not quietly decide what is not worth keeping — and hence a
+   * filtered line is **not** counted in `droppedSinceLast`, which means the queue
+   * overflowed and is worth acting on.
    *
    * A level name, or a syslog number (0 emerg … 7 debug, higher meaning more output), so
    * `6` is info and higher. Beats `LOGERHUB_LEVEL` in the environment.
-   *
-   * Distinct from `console.level`, which only decides what prints locally.
    */
   level?: Level | string | number
   /** Extends the default redacted body keys; it never replaces them. */
