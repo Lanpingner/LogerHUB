@@ -10,6 +10,7 @@ import { memo, useMemo, useState } from 'react'
 import { Check, Copy, X } from 'lucide-react'
 import type { LogRow } from '../lib/types'
 import { C, MONO, latencyColor, statusColor } from '../lib/tokens'
+import { closeCode, type CodeTone } from '../lib/ws-codes'
 import { HttpMethodIndicator, LatencyIndicator, StatusCodeIndicator } from './indicators'
 
 const MonacoEditor = dynamic(() => import('@monaco-editor/react'), {
@@ -22,17 +23,23 @@ const MonacoEditor = dynamic(() => import('@monaco-editor/react'), {
  *  data rather than as a question that does not apply. */
 const HTTP_TABS = ['Overview', 'Request', 'Response', 'Headers', 'Timing', 'Trace', 'Exception', 'Raw JSON'] as const
 const MCP_TABS = ['Overview', 'Arguments', 'Result', 'Timing', 'Error', 'Raw JSON'] as const
-type TabName = (typeof HTTP_TABS)[number] | (typeof MCP_TABS)[number]
+/** A socket has no request, no response and no headers of its own — the handshake's
+ *  belong to the connection, not to this line — and a frame has a payload where a
+ *  request has a body. `Frame` is absent from the set when the entry is not one. */
+const WS_TABS = ['Overview', 'Connection', 'Frame', 'Error', 'Raw JSON'] as const
+type TabName = (typeof HTTP_TABS)[number] | (typeof MCP_TABS)[number] | (typeof WS_TABS)[number]
 
-function section(row: LogRow, name: 'http' | 'mcp'): Record<string, unknown> {
+function section(row: LogRow, name: 'http' | 'mcp' | 'ws'): Record<string, unknown> {
   const h = row.payload?.[name]
   return h && typeof h === 'object' ? (h as Record<string, unknown>) : {}
 }
 
 const http = (row: LogRow): Record<string, unknown> => section(row, 'http')
 const mcp = (row: LogRow): Record<string, unknown> => section(row, 'mcp')
+const wsOf = (row: LogRow): Record<string, unknown> => section(row, 'ws')
 
 const isMcp = (row: LogRow): boolean => row.kind === 'mcp'
+const isWs = (row: LogRow): boolean => row.kind === 'ws'
 
 /** `TOOL` for a call this service served, `CALL` for one it made. The same two
  *  words the client prints in its own terminal. */
@@ -42,6 +49,46 @@ function McpRoleIndicator({ role }: { role?: string }) {
     <Box component="span" sx={{ fontFamily: MONO, fontSize: 11, fontWeight: 600, color: C.purple }}>
       {text}
     </Box>
+  )
+}
+
+/** `OPEN`, `CLOSE`, `ERR`, or the frame's direction. A message is the common case by
+ *  volume, so it reads as an arrow rather than a word: `IN` and `OUT` at a glance. */
+function WsEventIndicator({ event, role, direction }: { event?: string; role?: string; direction?: string }) {
+  const text =
+    event === 'message' ? (direction === 'out' ? 'OUT ↑' : 'IN ↓') : event === 'error' ? 'ERR' : (event ?? 'WS').toUpperCase()
+  const color = event === 'error' ? C.error : event === 'close' ? C.text2 : event === 'open' ? C.success : C.info
+  return (
+    <Tooltip title={(role === 'client' ? 'A connection this service dialled' : 'A connection this service accepted') + ' · ' + (event ?? 'ws')}>
+      <Box component="span" sx={{ fontFamily: MONO, fontSize: 11, fontWeight: 600, color, whiteSpace: 'nowrap' }}>
+        {text}
+      </Box>
+    </Tooltip>
+  )
+}
+
+const CODE_TONE: Record<CodeTone, string> = {
+  ok: C.success,
+  warn: C.warning,
+  bad: C.error,
+  app: C.info,
+  unknown: C.muted,
+}
+
+/** The close code with its name, in the slot an HTTP row uses for its status — the same
+ *  question in both cases: did this end the way it was supposed to. */
+function CloseCodeIndicator({ code }: { code?: number }) {
+  const info = closeCode(code)
+  if (info === undefined) return null
+  return (
+    <Tooltip title={info.name + ' — ' + info.detail}>
+      <Box
+        component="span"
+        sx={{ fontFamily: MONO, fontSize: 11, fontWeight: 600, color: CODE_TONE[info.tone], whiteSpace: 'nowrap', cursor: 'help' }}
+      >
+        {info.code} {info.name}
+      </Box>
+    </Tooltip>
   )
 }
 
@@ -237,8 +284,16 @@ export const RequestInspector = memo(function RequestInspector({
   const [tab, setTab] = useState<TabName>('Overview')
   const h = http(row)
   const m = mcp(row)
+  const w = wsOf(row)
   const tool = isMcp(row)
-  const TABS: readonly TabName[] = tool ? MCP_TABS : HTTP_TABS
+  const socket = isWs(row)
+  // A `Frame` tab on an open or close entry would be permanently empty, which reads as
+  // missing data rather than as a question that does not apply.
+  const TABS: readonly TabName[] = socket
+    ? WS_TABS.filter((t) => t !== 'Frame' || w.event === 'message')
+    : tool
+      ? MCP_TABS
+      : HTTP_TABS
   // Clicking a second row can change the kind under a selected tab, and the tab
   // that was open may not exist in the new set.
   const active: TabName = TABS.includes(tab) ? tab : 'Overview'
@@ -249,6 +304,9 @@ export const RequestInspector = memo(function RequestInspector({
     | undefined
   // A failed tool call's error is recorded by the client as name and message.
   const mcpErr = (m.error ?? undefined) as Record<string, unknown> | undefined
+  // A socket error is recorded as one string — the stack if there was one, else the
+  // message — because `ws` hands over an Error and nothing structured around it.
+  const wsErr = typeof row.payload?.error === 'string' ? row.payload.error : undefined
 
   return (
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', background: C.panel, minWidth: 0 }}>
@@ -263,7 +321,13 @@ export const RequestInspector = memo(function RequestInspector({
           borderBottom: '1px solid ' + C.border,
         }}
       >
-        {tool ? <McpRoleIndicator role={row.mcpRole} /> : <HttpMethodIndicator method={row.method} />}
+        {socket ? (
+          <WsEventIndicator event={row.wsEvent} role={row.wsRole} direction={row.direction} />
+        ) : tool ? (
+          <McpRoleIndicator role={row.mcpRole} />
+        ) : (
+          <HttpMethodIndicator method={row.method} />
+        )}
         <Box
           sx={{
             fontFamily: MONO,
@@ -278,7 +342,13 @@ export const RequestInspector = memo(function RequestInspector({
         >
           {(tool ? row.tool : row.path) ?? row.msg}
         </Box>
-        {tool ? <OutcomeIndicator ok={row.ok} /> : <StatusCodeIndicator status={row.status} />}
+        {socket ? (
+          <CloseCodeIndicator code={row.closeCode} />
+        ) : tool ? (
+          <OutcomeIndicator ok={row.ok} />
+        ) : (
+          <StatusCodeIndicator status={row.status} />
+        )}
         <CopyButton text={JSON.stringify(row.payload ?? { msg: row.msg }, null, 2)} label="Copy payload" />
         <Tooltip title="Close · Esc">
           <IconButton onClick={onClose} aria-label="Close inspector">
@@ -317,7 +387,38 @@ export const RequestInspector = memo(function RequestInspector({
             <Field label="Instance">{row.instance}</Field>
             <Field label="Source IP">{row.sourceIp}</Field>
             <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
-            {tool ? (
+            {socket ? (
+              <>
+                <Field label="Event">{row.wsEvent}</Field>
+                <Field label="Role">
+                  {row.wsRole === 'client'
+                    ? 'client — a connection this service dialled'
+                    : 'server — a connection this service accepted'}
+                </Field>
+                <Field label="Connection">{row.connectionId}</Field>
+                {row.wsEvent === 'message' ? (
+                  <>
+                    <Field label="Direction">{row.direction === 'out' ? 'out — sent by this service' : 'in — received'}</Field>
+                    <Field label="Frame size">{row.bytes == null ? null : humanBytes(row.bytes)}</Field>
+                  </>
+                ) : null}
+                {row.wsEvent === 'close' ? (
+                  <>
+                    <Field label="Close code">
+                      <CloseCodeIndicator code={row.closeCode} />
+                    </Field>
+                    <Field label="Reason" mono={false}>
+                      {row.closeReason}
+                    </Field>
+                    <Field label="Frames">
+                      {row.messagesIn == null && row.messagesOut == null
+                        ? null
+                        : (row.messagesIn ?? 0).toLocaleString() + ' in · ' + (row.messagesOut ?? 0).toLocaleString() + ' out'}
+                    </Field>
+                  </>
+                ) : null}
+              </>
+            ) : tool ? (
               <>
                 <Field label="Tool">{row.tool}</Field>
                 <Field label="Role">{row.mcpRole === 'client' ? 'client — a tool this service used' : 'server — a call this service served'}</Field>
@@ -333,19 +434,29 @@ export const RequestInspector = memo(function RequestInspector({
                 <Field label="Status">{row.status}</Field>
               </>
             )}
-            <Field label="Duration">
+            {/* On a close entry this is how long the socket was open, not a latency, so it
+                is neither labelled nor coloured as one: an hour-long connection is not slow. */}
+            <Field label={socket && row.wsEvent === 'close' ? 'Open for' : 'Duration'}>
               {row.duration != null ? (
-                <Box component="span" sx={{ color: latencyColor(row.duration) }}>
-                  {Math.round(row.duration)}ms
-                </Box>
+                socket && row.wsEvent === 'close' ? (
+                  <Box component="span" sx={{ color: C.text }}>{duration(row.duration)}</Box>
+                ) : (
+                  <Box component="span" sx={{ color: latencyColor(row.duration) }}>
+                    {Math.round(row.duration)}ms
+                  </Box>
+                )
               ) : null}
             </Field>
-            {tool ? null : <Field label="Size">{<Sizes req={req} res={res} />}</Field>}
+            {tool || socket ? null : <Field label="Size">{<Sizes req={req} res={res} />}</Field>}
             <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
             <Field label="Company">{row.company}</Field>
             <Field label="User">{row.user}</Field>
             <Field label="API key">{row.apiKey}</Field>
-            {tool ? <Field label="Call id">{row.callId}</Field> : <Field label="Request id">{row.requestId}</Field>}
+            {tool ? (
+              <Field label="Call id">{row.callId}</Field>
+            ) : socket ? null : (
+              <Field label="Request id">{row.requestId}</Field>
+            )}
             <Field label="Trace id">{row.traceId}</Field>
           </Box>
         ) : null}
@@ -380,6 +491,24 @@ export const RequestInspector = memo(function RequestInspector({
             </Box>
           ) : (
             <Empty what="headers" hint="Only allowlisted headers are captured, and this request carried none of them." />
+          )
+        ) : null}
+
+        {active === 'Connection' ? <WsConnectionTab row={row} ws={w} /> : null}
+
+        {active === 'Frame' ? (
+          w.payload !== undefined ? (
+            <Json value={w.payload} />
+          ) : (
+            <Empty
+              what="frame payload"
+              subject="frame"
+              hint={
+                w.binary === true
+                  ? 'This was a binary frame. Payloads are captured only when they parse as JSON, because nothing else can be redacted by key.'
+                  : 'Frame capture is off unless the service is started with messages: \'payload\'. With messages: \'meta\' the size and direction are recorded and the body is not.'
+              }
+            />
           )
         ) : null}
 
@@ -462,7 +591,33 @@ export const RequestInspector = memo(function RequestInspector({
           )
         ) : null}
 
-        {active === 'Error' ? (
+        {active === 'Error' && socket ? (
+          wsErr !== undefined ? (
+            <Box
+              component="pre"
+              sx={{
+                m: 0,
+                p: 3,
+                fontFamily: MONO,
+                fontSize: 11,
+                color: C.text2,
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                lineHeight: 1.6,
+              }}
+            >
+              {wsErr}
+            </Box>
+          ) : (
+            <Empty
+              what="error"
+              subject="connection"
+              hint="Nothing failed on this line. A socket error is recorded as its own entry, so look for an err line sharing this connection id."
+            />
+          )
+        ) : null}
+
+        {active === 'Error' && !socket ? (
           mcpErr ? (
             <Box sx={{ p: 3 }}>
               <Field label="Type">
@@ -494,6 +649,59 @@ export const RequestInspector = memo(function RequestInspector({
     </Box>
   )
 })
+
+/** A span in the units a connection lives in. An HTTP request is milliseconds; a socket
+ *  can be open for days, and "86400000ms" is not a number anyone reads. */
+function duration(ms: number): string {
+  if (ms < 1000) return Math.round(ms) + 'ms'
+  if (ms < 60_000) return (ms / 1000).toFixed(1) + 's'
+  if (ms < 3_600_000) return Math.round(ms / 60_000) + 'm ' + Math.round((ms % 60_000) / 1000) + 's'
+  if (ms < 86_400_000) return (ms / 3_600_000).toFixed(1) + 'h'
+  return (ms / 86_400_000).toFixed(1) + 'd'
+}
+
+/** Everything about the connection rather than this one line, plus the way to see the
+ *  rest of it: a connection's open, frames and close are separate entries, and the id is
+ *  what ties them together. */
+function WsConnectionTab({ row, ws }: { row: LogRow; ws: Record<string, unknown> }) {
+  const info = closeCode(row.closeCode)
+  return (
+    <Box sx={{ p: 3 }}>
+      <Field label="Connection">{row.connectionId}</Field>
+      <Field label="Path">{row.path}</Field>
+      <Field label="Role">{row.wsRole === 'client' ? 'client — this service dialled it' : 'server — this service accepted it'}</Field>
+      <Field label="Caller IP">{typeof ws.ip === 'string' ? ws.ip : null}</Field>
+      {row.wsEvent === 'close' ? (
+        <>
+          <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
+          <Field label="Open for">{row.duration == null ? null : duration(row.duration)}</Field>
+          <Field label="Frames in">{row.messagesIn?.toLocaleString()}</Field>
+          <Field label="Frames out">{row.messagesOut?.toLocaleString()}</Field>
+          <Field label="Close code">
+            <CloseCodeIndicator code={row.closeCode} />
+          </Field>
+          <Field label="Reason" mono={false}>
+            {row.closeReason}
+          </Field>
+          {info ? (
+            <Box sx={{ mt: 1.5, fontSize: 11.5, color: info.tone === 'bad' ? C.warning : C.muted, lineHeight: 1.7, maxWidth: 480 }}>
+              {info.detail}
+            </Box>
+          ) : null}
+        </>
+      ) : null}
+      <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7, maxWidth: 480 }}>
+        A connection is several entries — one open, one per frame if frame logging is on, one
+        close — so the frame counts and the duration appear on the close. To see the whole
+        connection, query{' '}
+        <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+          connection:{row.connectionId ?? '<id>'}
+        </Box>{' '}
+        in the Log Explorer.
+      </Box>
+    </Box>
+  )
+}
 
 const bytesOf = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined

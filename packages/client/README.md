@@ -226,6 +226,8 @@ guessing wrong either way is worse than saying which you have. Over HTTP or SSE,
 
 ## WebSocket traffic
 
+### Connections your service accepts
+
 `instrumentWs` logs a `ws` server's connections. It returns a function that detaches it:
 
 ```js
@@ -237,14 +239,60 @@ log.instrumentWs(wss, {
   resolveDims: (req) => ({ company_id: companyFromToken(req) }),
   ignore: (req) => req.url === '/internal',
   pending: true,             // show open connections in the in-flight block
+  captureIp: true,           // off by default: an IP is personal data
 })
 ```
 
-One entry per connection open, close and error. `close` carries the code, reason, duration and the message counts in each direction. `messages: 'meta'` adds an entry per message with its size and direction; `payload` also captures the body, redacted and size-capped (`maxPayloadBytes`, default 2048) — and only when it parses as JSON, since nothing else can be redacted by key.
+### Connections your service makes
 
-Outbound frames are counted by wrapping `send`, because `ws` emits no event for them. The original is always called: the instrumentation never replaces your own listeners, and a failure to log never stops a frame.
+The other half of the picture. A service that *consumes* a WebSocket — a market feed, another service's event stream — had no record of that connection at all:
 
-### Printing without streaming
+```js
+const socket = new WebSocket('wss://feed.example.com/v1')
+log.instrumentWsClient(socket, { messages: 'meta', dims: { feed: 'prices' } })
+```
+
+Pass it the socket as soon as you have one. A socket that is **already open** is handled: its open entry is written immediately, because `open` does not fire twice and a close with no open would be unbalanced.
+
+There is no incoming request on this end, so `dims` and `connectionId` are values rather than functions of one. `url` labels the connection; without it the socket's own url is used, reduced to host and path — never the query string, which is a common place to put a token.
+
+### What gets recorded
+
+One entry per connection open, close and error, all with `kind: 'ws'` under `meta.ws`:
+
+| Field | On | What it is |
+|---|---|---|
+| `event` | every | `open`, `message`, `close` or `error` |
+| `role` | every | `server` (accepted) or `client` (dialled) — the same word, meaning the same thing, as `meta.mcp.role` |
+| `connection_id` | every | ties a connection's entries together |
+| `path` | every | the request path, or the dialled url's host and path |
+| `duration_ms` | close, error | how long the socket was open |
+| `code`, `reason` | close | the close code and its reason |
+| `messages_in`, `messages_out` | close | frames each way, counted by the socket itself — so they are right even with `messages: 'none'` |
+| `direction`, `bytes`, `binary` | message | per frame |
+| `payload` | message | only under `messages: 'payload'`, redacted and size-capped |
+
+`messages: 'meta'` adds an entry per frame with its size and direction; `payload` also captures the body, redacted and capped by `maxPayloadBytes` (default 2048) — and only when it parses as JSON, since nothing else can be redacted by key. Frame entries are logged at `debug`, one per frame in each direction: on a chatty socket that is a large multiple of your request volume.
+
+Outbound frames are counted by wrapping `send`, because `ws` emits no event for them. The original is always called: the instrumentation never replaces your own listeners, and a failure to log never stops a frame or breaks a socket.
+
+### Finding them
+
+```
+kind:ws                       every socket line
+connection:c0ffee12           one connection, from open to close
+event:close code:1006         sockets that died without a close frame
+event:close code:>=4000       your own application close codes
+role:client                   connections this service dialled
+direction:out                 frames it sent
+path:/feed duration:>3600000  sockets on /feed open longer than an hour
+```
+
+`code:` is numeric, so `>=` and `<` work. `duration:` spans HTTP requests, MCP calls and sockets, which is why the field has the same name under all three.
+
+The console's **WebSockets** page reassembles connections from these entries — one row per socket, with its close code named, plus a breakdown of close codes and per-path totals. The connection count in its header is exact (counted at ingest, so a socket still open is counted); the table is built from a sample of the newest lines and says so.
+
+## Printing without streaming
 
 `log.printLine(text)` writes a line locally and sends nothing, keeping the in-flight block intact. Use it for banners and startup notices that are not log entries.
 

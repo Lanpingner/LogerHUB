@@ -17,7 +17,7 @@ import { createTransport, type Transport, type TransportState } from './transpor
 import { ulid } from './ulid'
 import { createExpressMiddleware } from './middleware'
 import { createConsoleView, formatArg, type ConsoleView } from './console'
-import { createWsInstrumentation } from './ws'
+import { createWsClientInstrumentation, createWsInstrumentation } from './ws'
 import { startPhase, timePhase } from './phases'
 import { recordMcpCall, wrapMcpClient, wrapMcpTool } from './mcp'
 import type { Logger, LoggerOptions, LogOptions, WebSocketServerLike, WsOptions } from './types'
@@ -634,6 +634,7 @@ function wrap(
     wrapMcpTool: (tool, handler, o) => wrapMcpTool(self, tool, handler, o),
     wrapMcpClient: (call, o) => wrapMcpClient(self, call, o),
     instrumentWs: (server, o) => createWsInstrumentation(self, server, o, core.console),
+    instrumentWsClient: (socket, o) => createWsClientInstrumentation(self, socket, o, core.console),
     time: timePhase,
     phase: startPhase,
     printLine: (text) => {

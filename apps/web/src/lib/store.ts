@@ -70,6 +70,9 @@ export interface UsageRow {
   clientErrors: number
   serverErrors: number
   errors: number
+  /** WebSocket connections opened in the hour, counted at ingest: one per socket,
+   *  not one per frame. 0 for an hour recorded before the column existed. */
+  wsConnections: number
 }
 
 /** Reads rows at exactly one hierarchy depth, so no aggregation across children is needed. */
@@ -82,12 +85,14 @@ export function usage(opts: {
   return withDb((db) => {
     const rows = db
       .prepare(
-        `SELECT hour, dims, lines, bytes, requests, classified, client_errors, server_errors, errors
+        `SELECT hour, dims, lines, bytes, requests, classified, client_errors, server_errors, errors,
+                ws_connections
            FROM usage_rollup WHERE depth = ? AND hour >= ? ORDER BY hour`,
       )
       .all(opts.depth, since) as {
       hour: number; dims: string; lines: number; bytes: number; requests: number
       classified: number; client_errors: number; server_errors: number; errors: number
+      ws_connections: number
     }[]
 
     const out: UsageRow[] = []
@@ -111,7 +116,7 @@ export function usage(opts: {
       out.push({
         hour: r.hour, dims, lines: r.lines, bytes: r.bytes, requests: r.requests,
         classified: r.classified ?? 0, clientErrors: r.client_errors ?? 0, serverErrors: r.server_errors ?? 0,
-        errors: r.errors,
+        errors: r.errors, wsConnections: r.ws_connections ?? 0,
       })
     }
     return out
@@ -128,6 +133,7 @@ export interface Totals {
   serverErrors: number
   errors: number
   bytes: number
+  wsConnections: number
 }
 
 /** Collapses the time dimension: one row per distinct dimension set. */
@@ -141,6 +147,7 @@ export function totals(opts: { depth: number; sinceHours: number; prefix?: Recor
       t = {
         label: r.dims[opts.labelKey] ?? 'unknown', dims: r.dims,
         lines: 0, requests: 0, classified: 0, clientErrors: 0, serverErrors: 0, errors: 0, bytes: 0,
+        wsConnections: 0,
       }
       byDims.set(key, t)
     }
@@ -151,6 +158,7 @@ export function totals(opts: { depth: number; sinceHours: number; prefix?: Recor
     t.serverErrors += r.serverErrors
     t.errors += r.errors
     t.bytes += r.bytes
+    t.wsConnections += r.wsConnections
   }
   return [...byDims.values()].sort((a, b) => b.requests - a.requests || b.lines - a.lines)
 }

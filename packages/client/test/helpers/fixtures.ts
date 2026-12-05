@@ -45,10 +45,17 @@ export const base = {
 
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-/** Polls `fn` every 5ms until truthy; rejects after `timeoutMs` (default 2000). */
-export async function waitFor(fn: () => boolean, timeoutMs = 2000): Promise<void> {
+/**
+ * Polls `fn` every 5ms until truthy; rejects after `timeoutMs` (default 2000).
+ *
+ * The result is awaited, so an async predicate works. It has to: without the await, a
+ * predicate returning a promise is a *always-truthy object*, so the wait passes
+ * instantly and silently — every assertion after it then races the thing it was
+ * supposed to wait for. That cost an afternoon in the WebSocket suite.
+ */
+export async function waitFor(fn: () => boolean | Promise<boolean>, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs
-  while (!fn()) {
+  while (!(await fn())) {
     if (Date.now() > deadline) throw new Error(`waitFor timed out after ${timeoutMs}ms`)
     await sleep(5)
   }

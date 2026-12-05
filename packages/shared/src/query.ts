@@ -1,4 +1,4 @@
-import { KINDS } from './protocol.ts'
+import { KINDS, META_SECTIONS } from './protocol.ts'
 
 /** LogerHub query language.
  *
@@ -68,8 +68,16 @@ export const FIELDS = {
   trace: { kind: 'meta', label: 'trace_id', numeric: false, help: 'Trace id' },
   instance: { kind: 'meta', label: 'instance', numeric: false, help: 'Server instance' },
 
-  kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request or mcp' },
+  kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request, mcp or ws' },
   tool: { kind: 'meta', label: 'tool', numeric: false, help: 'MCP tool name' },
+  /** Shared by mcp and ws, and meaning the same thing in both: did this service
+   *  serve the call, or make it. */
+  role: { kind: 'meta', label: 'role', numeric: false, help: 'server (served it) or client (made it)' },
+
+  event: { kind: 'meta', label: 'event', numeric: false, help: 'WebSocket open, message, close or error' },
+  connection: { kind: 'meta', label: 'connection_id', numeric: false, help: 'WebSocket connection id' },
+  code: { kind: 'meta', label: 'code', numeric: true, help: 'WebSocket close code, supports >= and <' },
+  direction: { kind: 'meta', label: 'direction', numeric: false, help: 'in (received) or out (sent)' },
 } as const
 
 export type FieldName = keyof typeof FIELDS
@@ -294,13 +302,19 @@ function fieldValue(c: Candidate, field: FieldName): string | undefined {
     const k = (c.meta as { kind?: unknown }).kind
     return typeof k === 'string' ? k : undefined
   }
-  const section = (name: 'http' | 'mcp'): Record<string, unknown> | undefined => {
+  const section = (name: string): Record<string, unknown> | undefined => {
     const v = (c.meta as Record<string, unknown>)[name]
     return v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : undefined
   }
-  // An entry has one or the other, never both, so the order between them is
-  // arbitrary; dims still win, as they always did.
-  const fromMeta = section('http')?.[spec.label] ?? section('mcp')?.[spec.label]
+  // Every kind's section, from the one table that lists them: an entry has one of
+  // them and never two, so the order between them is arbitrary. Iterating rather
+  // than naming them is what stops a new kind from being searchable server-side
+  // (where promotion handles it) but silently unsearchable in the live view.
+  let fromMeta: unknown
+  for (const name of META_SECTIONS) {
+    fromMeta = section(name)?.[spec.label]
+    if (fromMeta != null) break
+  }
   const v = c.dims[spec.label] ?? fromMeta
   return v == null ? undefined : String(v)
 }
@@ -387,6 +401,23 @@ export interface Suggestion {
   detail: string
 }
 
+/** Suggested values per field, for the ones with a fixed or conventional set.
+ *  Environments and services are not here: they come from what has actually been
+ *  seen, which this table cannot know. A field absent from it simply offers none. */
+const SUGGESTED_VALUES: Partial<Record<FieldName, string[]>> = {
+  kind: [...KINDS],
+  level: ['debug', 'info', 'warn', 'error', 'fatal'],
+  method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
+  status: ['200', '201', '400', '401', '403', '404', '422', '>=400', '>=500'],
+  duration: ['>100', '>500', '>1000', '>5000'],
+  role: ['server', 'client'],
+  event: ['open', 'message', 'close', 'error'],
+  direction: ['in', 'out'],
+  // 1006 first after the normal closes: it means the socket died without a close
+  // frame, which is the one close an operator is usually hunting for.
+  code: ['1000', '1001', '1006', '1011', '1012', '1013', '>=4000'],
+}
+
 export function suggest(input: string, caret: number, known: { services: string[]; envs: string[] }): Suggestion[] {
   const upto = input.slice(0, caret)
   const token = /[^\s]*$/.exec(upto)?.[0] ?? ''
@@ -401,23 +432,17 @@ export function suggest(input: string, caret: number, known: { services: string[
   const field = token.slice(0, colon).toLowerCase()
   const partial = token.slice(colon + 1).toLowerCase()
   if (!(field in FIELDS)) return []
+  // Narrowed by the guard above, which is what makes the table lookup type-safe.
+  const name = field as FieldName
 
+  // A table, not a ternary chain: the chain was eight deep before the WebSocket
+  // fields and each new one made the others harder to read.
   const values: string[] =
-    field === 'kind'
-      ? [...KINDS]
-      : field === 'level'
-      ? ['debug', 'info', 'warn', 'error', 'fatal']
-      : field === 'method'
-        ? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']
-        : field === 'status'
-          ? ['200', '201', '400', '401', '403', '404', '422', '>=400', '>=500']
-          : field === 'duration'
-            ? ['>100', '>500', '>1000', '>5000']
-            : field === 'env' || field === 'environment'
-              ? known.envs
-              : field === 'app' || field === 'application' || field === 'service'
-                ? known.services
-                : []
+    name === 'env' || name === 'environment'
+      ? known.envs
+      : name === 'app' || name === 'application' || name === 'service'
+        ? known.services
+        : (SUGGESTED_VALUES[name] ?? [])
 
   return values
     .filter((v) => v.toLowerCase().startsWith(partial))

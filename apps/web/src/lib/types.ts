@@ -6,8 +6,8 @@ export interface LogRow {
   application: string
   service: string
   env: string
-  /** Which structured kind this entry declared, when it declared one: `request`
-   *  or `mcp`. The inspector reads it to decide what it is looking at. */
+  /** Which structured kind this entry declared, when it declared one: `request`,
+   *  `mcp` or `ws`. The inspector reads it to decide what it is looking at. */
   kind?: string
   method?: string
   path?: string
@@ -30,6 +30,19 @@ export interface LogRow {
   mcpServer?: string
   callId?: string
   ok?: boolean
+  /** WebSocket fields. Present only on a `kind: 'ws'` row. `duration` above is
+   *  shared with HTTP and MCP, and on a `close` entry it is how long the socket
+   *  was open; `path` and `role` are shared too, which is what lets one `path:`
+   *  or `role:` term reach every kind. */
+  wsEvent?: string
+  wsRole?: string
+  connectionId?: string
+  direction?: string
+  closeCode?: number
+  closeReason?: string
+  messagesIn?: number
+  messagesOut?: number
+  bytes?: number
   msg: string
   payload: Record<string, unknown> | null
 }

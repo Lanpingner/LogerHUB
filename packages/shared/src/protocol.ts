@@ -5,9 +5,23 @@ export type Level = (typeof LEVELS)[number]
 /** The structured entry kinds. A closed set: the client's union, the gateway's
  *  validation and the console's renderers are all derived from it, so none of
  *  them can drift from the others. Anything else an entry claims is dropped. */
-export const KINDS = ['request', 'mcp'] as const
+export const KINDS = ['request', 'mcp', 'ws'] as const
 
 export type Kind = (typeof KINDS)[number]
+
+/**
+ * The `meta` section each kind's structured fields live under.
+ *
+ * `request` is the odd one: its section is `http`, which predates kinds and reads better on
+ * the wire than `meta.request.method` would. The rest match their kind name. This table is
+ * the single place that mapping is written down — the gateway's promotion table and the
+ * query language's field reader both derive from it, and before it existed each of them
+ * carried its own hard-coded pair of section names to forget to update.
+ */
+export const META_SECTION: Record<Kind, string> = { request: 'http', mcp: 'mcp', ws: 'ws' }
+
+/** Every `meta` section a structured kind uses, for code that must look in all of them. */
+export const META_SECTIONS: string[] = [...new Set(Object.values(META_SECTION))]
 
 export const HELLO_DEFAULTS = {
   maxEntriesPerBatch: 500,
