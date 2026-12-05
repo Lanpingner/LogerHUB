@@ -297,6 +297,36 @@ path:/feed duration:>3600000  sockets on /feed open longer than an hour
 
 The console's **WebSockets** page reassembles connections from these entries — one row per socket, with its close code named, plus a breakdown of close codes and per-path totals. The connection count in its header is exact (counted at ingest, so a socket still open is counted); the table is built from a sample of the newest lines and says so.
 
+## Grouping a job's lines with `task_id`
+
+A worker that pulls jobs from a queue writes many lines per job, from several components
+that have no idea a job exists. Set `task_id` as a dimension and every one of those lines
+becomes a row on the console's **Tasks** page, with when the job started, when it ended,
+how long it took, and what went wrong.
+
+```js
+const job = log.child({ dims: { task_id: String(workItemId) } })
+job.info('Starting work item', { meta: { param: 3557898 } })
+// ... the components beneath it log through `job`
+job.info('Finished Task', { meta: { result: 0 } })
+```
+
+Any dimension groups in the explorer; `task_id` is the one the console builds a page and a
+one-click link around. **Started** and **Ended** there are the first and last line logged
+under the id — for a worker that logs a start and a finish, those are the job's own bounds.
+
+`trace_id` works identically and is the one to reach for when the work crosses services: a
+trace spans services, a task is one unit of work's own lines. Both appear in the
+inspector's **Related** tab, which links from any line to all the others sharing it.
+
+Two things make a task row much more useful:
+
+- **Send the component name.** It shows up in the Tasks page's Components column, so you
+  can see which parts of the job took part. With `resolveMeta` or a plain `meta.logger`,
+  `meta: { logger: 'SLMWebsiteProcessor' }`.
+- **Put the outcome in `meta`, not only in the message.** `meta: { result: 0 }` on the
+  finish line makes "which jobs failed" a query rather than a read.
+
 ## Instance identity
 
 Every entry carries an `instance` dimension, so "which replica?" is answerable without

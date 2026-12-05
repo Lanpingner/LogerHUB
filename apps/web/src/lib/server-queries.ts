@@ -142,6 +142,40 @@ export interface SearchOutcome {
   tookMs: number
 }
 
+/** Runs a LogQL line query and maps the values to rows, newest first.
+ *
+ *  Shared by `searchLogs` and `tasks` rather than written twice: the query differs, the
+ *  Loki plumbing — the window, the direction, the error shapes — does not. */
+async function fetchLines(
+  logql: string,
+  minutes: number,
+  limit: number,
+): Promise<{ rows: LogRow[]; error?: string }> {
+  const end = Date.now() * 1e6
+  const start = (Date.now() - minutes * 60_000) * 1e6
+  const url =
+    LOKI + '/loki/api/v1/query_range?query=' + encodeURIComponent(logql) +
+    '&start=' + start + '&end=' + end +
+    '&limit=' + limit + '&direction=backward'
+
+  try {
+    const res = await fetch(url, { cache: 'no-store' })
+    if (!res.ok) {
+      const text = (await res.text().catch(() => '')).slice(0, 240)
+      return { rows: [], error: 'Loki returned ' + res.status + '. ' + text }
+    }
+    const body = (await res.json()) as { data?: { result?: LokiStream[] } }
+    const rows: LogRow[] = []
+    for (const s of body.data?.result ?? []) {
+      for (const [ns, line, meta] of s.values) rows.push(toRow(s.stream, ns, line, meta))
+    }
+    rows.sort((a, b) => b.ts - a.ts)
+    return { rows }
+  } catch (e) {
+    return { rows: [], error: 'Could not reach Loki at ' + LOKI + '. ' + (e as Error).message }
+  }
+}
+
 export async function searchLogs(opts: {
   q: string
   minutes: number
@@ -156,36 +190,112 @@ export async function searchLogs(opts: {
   if (issues.length) {
     return { rows: [], logql, issues, error: issues[0].message, tookMs: Date.now() - started }
   }
+  const { rows, error } = await fetchLines(logql, opts.minutes, opts.limit ?? 500)
+  return { rows, logql, issues: [], error, tookMs: Date.now() - started }
+}
 
-  const end = Date.now() * 1e6
-  const start = (Date.now() - opts.minutes * 60_000) * 1e6
-  const url =
-    LOKI + '/loki/api/v1/query_range?query=' + encodeURIComponent(logql) +
-    '&start=' + start + '&end=' + end +
-    '&limit=' + (opts.limit ?? 500) + '&direction=backward'
+/* ---------------------------------------------------------------------------
+ * Tasks: the lines of one unit of work, reassembled.
+ *
+ * A worker that pulls jobs from a queue writes many lines per job, from several
+ * components that have no idea a job exists. `task_id` is what ties them together, and
+ * this is the view that reads them back: one row per job, with when it started, when it
+ * ended, and what went wrong.
+ * ------------------------------------------------------------------------ */
 
-  try {
-    const res = await fetch(url, { cache: 'no-store' })
-    if (!res.ok) {
-      const text = (await res.text().catch(() => '')).slice(0, 240)
-      return { rows: [], logql, issues: [], error: 'Loki returned ' + res.status + '. ' + text, tookMs: Date.now() - started }
+export interface TaskRow {
+  taskId: string
+  /** Services that logged under this task. More than one means the work crossed a
+   *  process boundary, which is worth seeing rather than flattening. */
+  services: string[]
+  env: string
+  /** The first and last line *logged* under this id — not necessarily when the job
+   *  started and stopped, which only the job knows. For a worker that logs a start and
+   *  a finish they are the same thing; for one that does not, these are bounds. */
+  startedAt: number
+  endedAt: number
+  /** endedAt - startedAt. Zero for a task that logged exactly one line. */
+  durationMs: number
+  lines: number
+  errors: number
+  warnings: number
+  /** Distinct `meta.logger` values: which components took part. Empty when the service
+   *  does not send one, which the page says rather than showing a silent zero. */
+  components: string[]
+  /** The worst level any line reached, for one-glance triage. */
+  worstLevel: string
+  /** The newest line's message: for a finished job, usually its outcome. */
+  lastMessage: string
+  company?: string
+  instance?: string
+}
+
+/** Every line carrying a task id. `task_id != ""` and not `task:*`, which compiles to a
+ *  regex that matches the empty string and therefore selects every line in the range. */
+const WITH_TASK = '{service=~".+"} | task_id != ""'
+
+const LEVEL_ORDER = ['debug', 'info', 'warn', 'error', 'fatal']
+
+export async function tasks(
+  minutes: number,
+  limit = 5000,
+): Promise<{ rows: TaskRow[]; lines: number; tookMs: number; error?: string }> {
+  const started = Date.now()
+  const { rows: lines, error } = await fetchLines(WITH_TASK, minutes, limit)
+
+  const byTask = new Map<string, TaskRow & { componentSet: Set<string>; serviceSet: Set<string> }>()
+  for (const row of lines) {
+    const id = row.taskId
+    if (!id) continue
+    let task = byTask.get(id)
+    if (task === undefined) {
+      task = {
+        taskId: id,
+        services: [],
+        env: row.env,
+        startedAt: row.ts,
+        endedAt: row.ts,
+        durationMs: 0,
+        lines: 0,
+        errors: 0,
+        warnings: 0,
+        components: [],
+        worstLevel: 'debug',
+        // Rows arrive newest first, so the first one seen is the last one logged.
+        lastMessage: row.msg,
+        company: row.company,
+        instance: row.instance,
+        componentSet: new Set<string>(),
+        serviceSet: new Set<string>(),
+      }
+      byTask.set(id, task)
     }
-    const body = (await res.json()) as { data?: { result?: LokiStream[] } }
-    const rows: LogRow[] = []
-    for (const s of body.data?.result ?? []) {
-      for (const [ns, line, meta] of s.values) rows.push(toRow(s.stream, ns, line, meta))
-    }
-    rows.sort((a, b) => b.ts - a.ts)
-    return { rows, logql, issues: [], tookMs: Date.now() - started }
-  } catch (e) {
-    return {
-      rows: [],
-      logql,
-      issues: [],
-      error: 'Could not reach Loki at ' + LOKI + '. ' + (e as Error).message,
-      tookMs: Date.now() - started,
-    }
+    task.lines += 1
+    task.startedAt = Math.min(task.startedAt, row.ts)
+    task.endedAt = Math.max(task.endedAt, row.ts)
+    if (row.level === 'error' || row.level === 'fatal') task.errors += 1
+    if (row.level === 'warn') task.warnings += 1
+    if (LEVEL_ORDER.indexOf(row.level) > LEVEL_ORDER.indexOf(task.worstLevel)) task.worstLevel = row.level
+    if (row.service) task.serviceSet.add(row.service)
+    const component = (row.payload?.logger ?? (row.payload?.meta as Record<string, unknown> | undefined)?.logger) as
+      | string
+      | undefined
+    if (typeof component === 'string' && component) task.componentSet.add(component)
+    task.company ??= row.company
+    task.instance ??= row.instance
   }
+
+  const rows: TaskRow[] = [...byTask.values()]
+    .map(({ componentSet, serviceSet, ...task }) => ({
+      ...task,
+      durationMs: task.endedAt - task.startedAt,
+      components: [...componentSet].sort(),
+      services: [...serviceSet].sort(),
+    }))
+    // Newest first: a worker loop's most recent jobs are the ones being asked about.
+    .sort((a, b) => b.endedAt - a.endedAt)
+
+  return { rows, lines: lines.length, tookMs: Date.now() - started, error }
 }
 
 export interface Bucket {

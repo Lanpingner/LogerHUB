@@ -301,7 +301,12 @@ for (const [company, user, n] of [['acme', 'u_1', 6], ['globex', 'u_7', 3]]) {
     })
   }
 }
-log.error('card declined', { dims: { company_id: 'acme', user_id: 'u_1' }, meta: { http: { status: 502 } } })
+// Under the same task as the nine lines above, so the Tasks page's failure path — the
+// error count, the worst level, the Failed tasks panel — is exercised rather than assumed.
+log.error('card declined', {
+  dims: { company_id: 'acme', user_id: 'u_1', task_id: 'nightly-import' },
+  meta: { http: { status: 502 } },
+})
 // Deliberately at info level with failing statuses. The usage counters must
 // classify these from the status, which the old level-based proxy could not: it
 // would have called both of them successes.
@@ -422,6 +427,7 @@ await page('/live', ['Live Console'])
 await page('/endpoints', ['API Endpoints'])
 await page('/mcp', ['MCP Tools'])
 await page('/websockets', ['WebSockets'])
+await page('/tasks', ['Tasks'])
 await page('/environments', ['Environments'])
 await page('/instances', ['Instances'])
 await page('/services', ['Services'])
@@ -547,7 +553,7 @@ await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('path:/v1/us
 // filters on fields the gateway never promoted — so they matched nothing on stored data
 // while looking like perfectly good queries. The fake Loki honours label filters now, so
 // an empty result here is a real failure rather than a harness artefact.
-for (const [term, expected] of [['task:nightly-import', 9], ['trace:tr-acme', 6]]) {
+for (const [term, expected] of [['task:nightly-import', 10], ['trace:tr-acme', 6]]) {
   await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent(term), (b) => {
     const rows = b.rows ?? []
     if (rows.length === 0) return [term + ' selected nothing — is the dimension promoted?']
@@ -607,6 +613,34 @@ if (pythonRan) {
     missing: [],
   })
 }
+
+// The Tasks page's own API: the lines of one unit of work, reassembled. The TS client
+// sent nine lines under `nightly-import` and the Python client two under `py-task-1`, so
+// this asserts the grouping, the bounds and the per-task counts rather than just a 200.
+await api('/api/tasks?range=24h&limit=5000', (b) => {
+  const rows = b.rows ?? []
+  const missing = []
+  if (rows.length < 2) return ['tasks=' + rows.length + ', wanted at least the two the clients sent']
+  const nightly = rows.find((r) => r.taskId === 'nightly-import')
+  if (!nightly) return ['no nightly-import task']
+  if (nightly.lines !== 10) missing.push('nightly-import lines=' + nightly.lines + ', wanted 10')
+  // One of those ten is log.error('card declined'), so the task must read as failed.
+  if (nightly.errors !== 1) missing.push('nightly-import errors=' + nightly.errors + ', wanted 1')
+  if (nightly.worstLevel !== 'error') missing.push('worstLevel=' + nightly.worstLevel + ', wanted error')
+  if (!(nightly.endedAt >= nightly.startedAt)) missing.push('ended before it started')
+  if (nightly.durationMs !== nightly.endedAt - nightly.startedAt) missing.push('duration does not match the bounds')
+  if (!nightly.services.includes('public-api')) missing.push('services=' + JSON.stringify(nightly.services))
+
+  if (pythonRan) {
+    const pyTask = rows.find((r) => r.taskId === 'py-task-1')
+    if (!pyTask) missing.push('no py-task-1 task from the Python client')
+    else {
+      if (pyTask.lines !== 2) missing.push('py-task-1 lines=' + pyTask.lines + ', wanted 2')
+      if (pyTask.warnings !== 1) missing.push('py-task-1 warnings=' + pyTask.warnings + ', wanted 1')
+    }
+  }
+  return missing
+})
 
 // Exact per-environment counts, straight from Loki rather than a sample.
 await api('/api/environments?range=24h', (b) => {
