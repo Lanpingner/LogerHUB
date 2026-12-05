@@ -665,12 +665,20 @@ function duration(ms: number): string {
  *  what ties them together. */
 function WsConnectionTab({ row, ws }: { row: LogRow; ws: Record<string, unknown> }) {
   const info = closeCode(row.closeCode)
+  // The handshake's query, which for a socket is usually the only thing distinguishing
+  // one connection from another: which room, which symbol, which protocol version.
+  const query = asEntries(ws.query)
   return (
     <Box sx={{ p: 3 }}>
       <Field label="Connection">{row.connectionId}</Field>
       <Field label="Path">{row.path}</Field>
       <Field label="Role">{row.wsRole === 'client' ? 'client — this service dialled it' : 'server — this service accepted it'}</Field>
       <Field label="Caller IP">{typeof ws.ip === 'string' ? ws.ip : null}</Field>
+      {query ? (
+        <Box sx={{ mt: 1.5 }}>
+          <KeyValues title="Handshake query" entries={query} />
+        </Box>
+      ) : null}
       {row.wsEvent === 'close' ? (
         <>
           <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
@@ -692,8 +700,13 @@ function WsConnectionTab({ row, ws }: { row: LogRow; ws: Record<string, unknown>
       ) : null}
       <Box sx={{ mt: 2, fontSize: 11, color: C.muted, lineHeight: 1.7, maxWidth: 480 }}>
         A connection is several entries — one open, one per frame if frame logging is on, one
-        close — so the frame counts and the duration appear on the close. To see the whole
-        connection, query{' '}
+        close — so the frame counts and the duration appear on the close, and the handshake
+        query rides the connection's entries rather than every frame. Query values are
+        redacted by key and by url value before they leave the service, so a{' '}
+        <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+          ?token=
+        </Box>{' '}
+        never arrives here. To see the whole connection, query{' '}
         <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
           connection:{row.connectionId ?? '<id>'}
         </Box>{' '}

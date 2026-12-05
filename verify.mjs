@@ -321,7 +321,7 @@ const wss = new WebSocketServer({ server: wsHttp })
 await new Promise((resolve) => wsHttp.listen(0, '127.0.0.1', resolve))
 log.instrumentWs(wss, { messages: 'meta', resolveDims: () => ({ company_id: 'acme' }) })
 await new Promise((resolve, reject) => {
-  const socket = new WebSocket('ws://127.0.0.1:' + wsHttp.address().port + '/feed')
+  const socket = new WebSocket('ws://127.0.0.1:' + wsHttp.address().port + '/feed?room=42&token=sekret')
   socket.on('error', reject)
   socket.on('open', () => {
     socket.send('hello from verify')
@@ -460,6 +460,14 @@ await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:ws'), 
   if (!dialled) missing.push('no client-side (dialled) entry')
 
   if (open && open.path !== '/feed') missing.push('open path=' + open.path + ', wanted /feed')
+  // The handshake query, redacted on its way through the client. `?token=` is where a
+  // WebSocket's credential usually lives, so this asserts both halves: the useful
+  // parameter arrives, and the secret one does not.
+  const q = open?.payload?.ws?.query
+  if (!q) missing.push('open carries no handshake query')
+  if (q && q.room !== '42') missing.push('query room=' + q.room + ', wanted 42')
+  if (q && q.token !== '[redacted]') missing.push('query token=' + q.token + ', wanted [redacted]')
+  if (frame && frame.payload?.ws?.query !== undefined) missing.push('a frame entry repeated the handshake query')
   if (open && !open.connectionId) missing.push('open carries no connection id')
   if (close && close.closeCode !== 4001) missing.push('close code=' + close.closeCode + ', wanted 4001')
   if (close && close.closeReason !== 'verified') missing.push('close reason=' + close.closeReason)
@@ -476,6 +484,20 @@ await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:ws'), 
   if (open && open.company !== 'acme') missing.push('open company=' + open.company + ', wanted acme')
   return missing
 })
+
+// Nothing secret left the client, checked against everything the gateway pushed rather
+// than against one field. A redaction bug that writes the token into some *other* place —
+// a path, a reason, an error string — would pass every assertion above and fail here.
+{
+  const body = JSON.stringify(pushed)
+  const leaked = ['sekret'].filter((t) => body.includes(t))
+  checks.push({
+    path: 'no handshake credential reached Loki',
+    status: 200,
+    ok: leaked.length === 0,
+    missing: leaked.map((t) => 'found ' + t + ' in a pushed stream'),
+  })
+}
 
 // The term and the promotion have to agree, which is the failure mode a unit test cannot
 // see: `connection:` compiles to a metadata filter, so this returns rows only if the

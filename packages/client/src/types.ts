@@ -381,6 +381,13 @@ export interface WsOptions {
   captureIp?: boolean
   /** Trusted proxy hops when reading `x-forwarded-for` for `captureIp`. Default 0. */
   trustProxyHops?: number
+  /**
+   * Capture the handshake url's query string as `meta.ws.query`, on the connection's own
+   * entries (`open`, `close`, `error`) and not on each frame. On by default and redacted
+   * by key and by url value, the same two passes an HTTP query gets. `path` never carries
+   * it either way.
+   */
+  query?: boolean
 }
 
 /**
@@ -404,6 +411,12 @@ export interface WsClientOptions {
    * common place to put a token.
    */
   url?: string
+  /**
+   * Capture the dialled url's query string as `meta.ws.query`, redacted, on the
+   * connection's own entries rather than on each frame. On by default. Read from the
+   * socket's own url, so it is what was actually dialled rather than the `url` label.
+   */
+  query?: boolean
 }
 
 /** The low-level surface a pino or winston adapter writes through. */

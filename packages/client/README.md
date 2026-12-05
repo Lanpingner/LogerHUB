@@ -269,8 +269,13 @@ One entry per connection open, close and error, all with `kind: 'ws'` under `met
 | `duration_ms` | close, error | how long the socket was open |
 | `code`, `reason` | close | the close code and its reason |
 | `messages_in`, `messages_out` | close | frames each way, counted by the socket itself — so they are right even with `messages: 'none'` |
+| `query` | open, close, error | the handshake url's query string, redacted |
 | `direction`, `bytes`, `binary` | message | per frame |
 | `payload` | message | only under `messages: 'payload'`, redacted and size-capped |
+
+`query` rides the connection's own entries and not each frame: it belongs to the connection, and a chatty socket is exactly where paying for it per frame would hurt. It goes through the same two redaction passes an HTTP query does — by key, so `?token=` arrives `[redacted]`, and by url value, so `?redirect=https://app/cb?code=…` is cut back to its path. `path` never carries the query either way, because a path with a query on it is a different string per connection, which is what makes per-path grouping useless. Turn it off with `query: false`.
+
+Every entry also carries whatever dimensions the logger carries, including `instance` — so a socket is attributable to the replica that served it without any ws-specific configuration. See [Instance identity](#instance-identity) below.
 
 `messages: 'meta'` adds an entry per frame with its size and direction; `payload` also captures the body, redacted and capped by `maxPayloadBytes` (default 2048) — and only when it parses as JSON, since nothing else can be redacted by key. Frame entries are logged at `debug`, one per frame in each direction: on a chatty socket that is a large multiple of your request volume.
 
@@ -291,6 +296,27 @@ path:/feed duration:>3600000  sockets on /feed open longer than an hour
 `code:` is numeric, so `>=` and `<` work. `duration:` spans HTTP requests, MCP calls and sockets, which is why the field has the same name under all three.
 
 The console's **WebSockets** page reassembles connections from these entries — one row per socket, with its close code named, plus a breakdown of close codes and per-path totals. The connection count in its header is exact (counted at ingest, so a socket still open is counted); the table is built from a sample of the newest lines and says so.
+
+## Instance identity
+
+Every entry carries an `instance` dimension, so "which replica?" is answerable without
+configuring anything per log site. It defaults to `os.hostname()`, which inside a container
+is the container id — the thing you actually want. It is a base dimension, merged into every
+entry the logger produces: requests, MCP calls, WebSocket connections and ordinary log lines
+alike.
+
+```js
+createLogger({ /* ... */, instance: 'replica-7' })   // a name you choose
+createLogger({ /* ... */, instance: false })          // opt out entirely
+```
+
+`resolveDims` and per-call `dims` are merged *on top* of it, so adding dimensions never
+drops the instance — but a `dims.instance` you set yourself does win, deliberately. The
+console's Instances page is built on this field, and a service running with
+`instance: false` will not appear there.
+
+The local terminal printer leaves it out of its lines on purpose: on your own machine the
+hostname is the same on every line, so it is noise.
 
 ## Printing without streaming
 
@@ -386,7 +412,8 @@ Every request entry also carries what the caller asked for and how big the excha
 `path` still has the query string stripped off it, and `route` is still the pattern — the
 cardinality of per-route counts depends on both. The query lives beside them as data instead.
 
-Values go through **two** redaction passes, because they catch different things:
+Values go through **two** redaction passes, because they catch different things (the same
+two a WebSocket handshake query gets — one implementation, shared):
 
 - **By key**, the same pass a body gets, so `?api_key=…` arrives as `[redacted]`.
 - **By value**, for a URL. `?redirect_uri=https://app/cb?code=SECRET` is recorded as
