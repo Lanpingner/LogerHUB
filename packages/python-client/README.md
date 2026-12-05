@@ -140,6 +140,33 @@ A logged exception alone marks the task **errored**, not failed — a job can th
 retry and finish fine, so only `meta.task.ok` settles it. Both together is the useful
 combination: the outcome says what happened, the exception says why.
 
+### A job that finished but runs again
+
+A polling worker's job is usually not finished-and-done but finished-and-queued-again. Say
+when, and the Tasks page shows it in a **Next run** column:
+
+```python
+job.info(
+    f"Finished Task {wid} with result {result} and reschedule at {next_run}",
+    meta={"task": {
+        "ok": result == 0,
+        "result": result,
+        "duration_ms": elapsed_ms,
+        "reschedule_at": next_run.isoformat(),   # or reschedule_s: 600
+    }},
+)
+```
+
+`reschedule_at` takes an ISO timestamp, epoch milliseconds or epoch seconds.
+`reschedule_s` is the other spelling, for a worker that only knows "in N seconds" — the
+page turns it into a time measured from the line that said it.
+
+**It is deliberately not part of the outcome.** This run can have succeeded *and* another
+still be due; folding the two together would lose the only part anyone asks about when a
+queue stops draining. A next-run time already in the past shows amber: it may mean the
+scheduler is behind, or simply that the next run came back under a different `task_id`,
+which the console cannot tell apart.
+
 ## Levels
 
 Python's names and the wire's differ, so both spellings work and map to one wire level:

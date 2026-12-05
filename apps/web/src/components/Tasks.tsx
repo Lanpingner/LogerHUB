@@ -29,6 +29,8 @@ interface TaskRow {
   reportedMs?: number
   exception?: { type?: string; message?: string }
   exceptions: number
+  rescheduledAt?: number
+  rescheduleSeconds?: number
   company?: string
   instance?: string
 }
@@ -114,6 +116,61 @@ function Outcome({ task }: { task: TaskRow }) {
   )
 }
 
+/** How far off a time is, in words. "in 4m", "2m ago".
+ *
+ *  The relative gap is the actionable half of a next-run time: whether a queue is keeping
+ *  up is a question about *now*, and reading it off two absolute timestamps is arithmetic
+ *  the page can do instead. */
+function relative(ms: number, now: number): string {
+  const delta = ms - now
+  const magnitude = Math.abs(delta)
+  const unit =
+    magnitude < 60_000
+      ? Math.round(magnitude / 1000) + 's'
+      : magnitude < 3_600_000
+        ? Math.round(magnitude / 60_000) + 'm'
+        : magnitude < 86_400_000
+          ? (magnitude / 3_600_000).toFixed(1) + 'h'
+          : (magnitude / 86_400_000).toFixed(1) + 'd'
+  return delta >= 0 ? 'in ' + unit : unit + ' ago'
+}
+
+/** When the job runs next: the time it named, with how far away that is beside it.
+ *
+ *  A time in the past is the signal worth having — it means the next run was due and has
+ *  not been seen, which is what a stalled scheduler looks like from here. It is not proof
+ *  of one: the run may have happened under a new task id, which this page cannot know. So
+ *  it is coloured as a question, not an alarm. */
+function NextRun({ task, now }: { task: TaskRow; now: number }) {
+  if (task.rescheduledAt === undefined) {
+    return (
+      <Box component="span" sx={{ color: C.muted }}>
+        —
+      </Box>
+    )
+  }
+  const overdue = task.rescheduledAt < now
+  const detail =
+    day(task.rescheduledAt) +
+    ' ' +
+    new Date(task.rescheduledAt).toISOString().slice(11, 19) +
+    'Z' +
+    (task.rescheduleSeconds !== undefined ? ' · the job reported a ' + task.rescheduleSeconds + 's delay' : '') +
+    (overdue
+      ? ' · due already and no later run has been seen under this id, which may mean the scheduler is behind — or that the run came back with a different task id.'
+      : '')
+  return (
+    <Tooltip title={detail} placement="top">
+      <Box component="span" sx={{ cursor: 'help', whiteSpace: 'nowrap' }}>
+        <Box component="span" sx={{ color: overdue ? C.warning : C.text2 }}>
+          {clock(task.rescheduledAt)}
+        </Box>
+        <Box component="span" sx={{ color: C.muted }}> {relative(task.rescheduledAt, now)}</Box>
+      </Box>
+    </Tooltip>
+  )
+}
+
 /** The reason, when a line under the task carried one.
  *
  *  A row that says "failed" and nothing else sends you to the lines to find out why, and
@@ -179,6 +236,9 @@ export function Tasks() {
   })
 
   const rows = data?.rows ?? []
+  // One instant for the whole table: rows computing their own `Date.now()` would disagree
+  // with each other by the render's duration, which is visible on a boundary like "in 0s".
+  const now = data ? Date.now() : 0
 
   const summary = useMemo(() => {
     let failed = 0
@@ -188,8 +248,10 @@ export function Tasks() {
     let lines = 0
     let slowest = 0
     let threw = 0
+    let rescheduled = 0
     for (const task of rows) {
       if (task.exceptions > 0) threw++
+      if (task.rescheduledAt !== undefined) rescheduled++
       if (task.outcome === 'failed') failed++
       else if (task.outcome === 'errored') errored++
       else if (task.outcome === 'ok') ok++
@@ -197,7 +259,7 @@ export function Tasks() {
       lines += task.lines
       slowest = Math.max(slowest, task.durationMs)
     }
-    return { failed, errored, ok, unknown, lines, slowest, threw }
+    return { failed, errored, ok, unknown, lines, slowest, threw, rescheduled }
   }, [rows])
 
   // Declared failures first, then the ones that only logged loudly: the first group is
@@ -250,6 +312,7 @@ export function Tasks() {
               { label: 'Failed', text: summary.failed.toLocaleString(), tone: summary.failed ? C.error : C.text2, hint: 'The job reported failing. The number worth alerting on, because the job itself said so.' },
               { label: 'Errored', text: summary.errored.toLocaleString(), tone: summary.errored ? C.warning : C.text2, hint: 'No outcome reported, but an error-level line was logged or something threw. A weaker claim: a job can throw, catch, retry and finish fine.' },
               { label: 'Threw', text: summary.threw.toLocaleString(), tone: summary.threw ? C.error : C.text2, hint: 'Tasks with at least one line carrying an exception. The Why column shows its type and message.' },
+              { label: 'Rescheduled', text: summary.rescheduled.toLocaleString(), tone: C.info, hint: 'Finished this run and due to run again. Separate from the outcome: this run can have succeeded and another still be coming.' },
               { label: 'Succeeded', text: summary.ok.toLocaleString(), tone: summary.ok ? C.success : C.text2, hint: 'The job reported succeeding.' },
               { label: 'Said nothing', text: summary.unknown.toLocaleString(), tone: C.muted, hint: 'No outcome reported and nothing above a warning. Not the same as success — send meta.task.ok to make it definite.' },
               { label: 'Longest', text: duration(summary.slowest), tone: C.text2, hint: 'First to last logged line of a single task.' },
@@ -307,12 +370,12 @@ export function Tasks() {
         <Panel title="Tasks" hint={rows.length + ' in this range'} flush minHeight={360}>
           <Box component="table" sx={{ width: '100%', borderCollapse: 'collapse' }}>
             <TableHead
-              cols={['Task', 'Service', 'Started', 'Ended', 'Duration', 'Outcome', 'Lines', 'Warn', 'Err', 'Components', 'Last line']}
+              cols={['Task', 'Service', 'Started', 'Ended', 'Duration', 'Outcome', 'Next run', 'Lines', 'Warn', 'Err', 'Components', 'Why']}
               rightFrom={4}
             />
             <Box component="tbody">
               {rows.length === 0 ? (
-                <EmptyRow cols={11}>
+                <EmptyRow cols={12}>
                   No line in this range carried a task id. Set one as a dimension —{' '}
                   <code>log.child(dims={'{'}&quot;task_id&quot;: job.id{'}'})</code> in Python, or{' '}
                   <code>log.child({'{'} dims: {'{'} task_id: job.id {'}'} {'}'})</code> in the Node client — and
@@ -368,6 +431,9 @@ export function Tasks() {
                     </Cell>
                     <Cell right>
                       <Outcome task={task} />
+                    </Cell>
+                    <Cell right>
+                      <NextRun task={task} now={now} />
                     </Cell>
                     <Cell right>{task.lines.toLocaleString()}</Cell>
                     <Cell right color={task.warnings ? C.warning : C.muted}>
@@ -431,6 +497,20 @@ export function Tasks() {
             </Box>
             , which both clients already write for a logged exception. Where none was recorded it falls back to
             the task's last line.
+            <br />
+            <b>Next run</b> is when the job said it would run again —{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              meta.task.reschedule_at
+            </Box>
+            , or a{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              reschedule_s
+            </Box>{' '}
+            delay. It is kept apart from the outcome because they answer different
+            questions: this run can have succeeded and another still be due. A time already
+            past is amber rather than red — it may mean the scheduler is behind, or simply
+            that the next run came back under a different task id, which this page cannot
+            tell apart.
           </Box>
         </Panel>
       </Box>

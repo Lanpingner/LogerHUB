@@ -374,6 +374,20 @@ The Tasks page reads `meta.error` into its **Why** column. A logged exception al
 the task *errored*, not failed — a job can throw, catch, retry and finish fine — so pair
 it with `meta.task.ok`: the outcome says what happened, the exception says why.
 
+### A job that finished but runs again
+
+Say when the next run is due and it appears in the Tasks page's **Next run** column:
+
+```js
+job.info(`Finished Task ${workItemId} with result ${result}`, {
+  meta: { task: { ok: result === 0, result, reschedule_at: nextRun.toISOString() } },
+})
+```
+
+`reschedule_at` accepts an ISO timestamp, epoch milliseconds or epoch seconds;
+`reschedule_s` is the alternative for a worker that only knows a delay. Kept apart from
+the outcome on purpose: this run can have succeeded and another still be due.
+
 ## Instance identity
 
 Every entry carries an `instance` dimension, so "which replica?" is answerable without

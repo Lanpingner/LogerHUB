@@ -355,9 +355,20 @@ await new Promise((resolve_) => upHttp.close(resolve_))
 
 // Two tasks that declare how they ended, at info level — which is how a worker normally
 // reports an outcome, and exactly the case that reading log levels gets wrong.
+// Finished this run and due again at a named time — the shape of a polling worker, where
+// `ok` and "there is another run coming" are both true at once.
+const nextRun = new Date(Date.now() + 15 * 60_000).toISOString()
 log.log('info', 'Finished Task 10462855 with result 0', {
   dims: { task_id: 'ota-sync-ok', company_id: 'acme' },
-  meta: { logger: 'SystaskObject', task: { ok: true, result: 0, duration_ms: 12_000 } },
+  meta: {
+    logger: 'SystaskObject',
+    task: { ok: true, result: 0, duration_ms: 12_000, reschedule_at: nextRun },
+  },
+})
+// The other spelling: a worker that only knows "in N seconds", never an absolute time.
+log.log('info', 'Finished Task 10470001 with result 0', {
+  dims: { task_id: 'ota-sync-delayed', company_id: 'acme' },
+  meta: { logger: 'SystaskObject', task: { ok: true, result: 0, reschedule_s: 600 } },
 })
 log.log('info', 'Finished Task 10464854 with result 1', {
   dims: { task_id: 'ota-sync-failed', company_id: 'acme' },
@@ -480,12 +491,12 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
  * assertions pin it, and a bare 12 told the next reader nothing about what would change
  * it — the WebSocket work added five lines and broke all three at once.
  *   9 requests + 1 error + 1 404 + 1 500               = 12 http
- *   two task finish lines declaring an outcome          =  2 plain log lines
+ *   three task finish lines declaring an outcome        =  3 plain log lines
  *   one task line carrying an exception                 =  1 plain log line
  *   open + one frame + close on the accepted socket     =  3 ws
  *   open + close on the dialled socket                  =  2 ws
  *   the Python client's plain, two task and secret lines =  4 py (0 when skipped) */
-const HTTP_LINES = 15
+const HTTP_LINES = 16
 const WS_LINES = 5
 const PYTHON_LINES = pythonRan ? 4 : 0
 const TOTAL_LINES = HTTP_LINES + WS_LINES + PYTHON_LINES
@@ -677,6 +688,29 @@ await api('/api/tasks?range=24h&limit=5000', (b) => {
     // The job's own measure, not the gap between its first and last line (one line: 0ms).
     if (failed.durationMs !== 3400) missing.push('durationMs=' + failed.durationMs + ', wanted the reported 3400')
     if (!failed.components.includes('SystaskObject')) missing.push('components=' + JSON.stringify(failed.components))
+    // Finished and due again: both true at once, which is why they are separate fields.
+    if (ok.rescheduledAt === undefined) missing.push('ota-sync-ok reported no next run')
+    else if (Math.abs(ok.rescheduledAt - Date.parse(nextRun)) > 1000) {
+      missing.push('next run=' + new Date(ok.rescheduledAt).toISOString() + ', wanted ' + nextRun)
+    }
+    // A reschedule says nothing about how this run went.
+    if (ok.outcome !== 'ok') missing.push('a rescheduled task lost its outcome')
+    if (failed.rescheduledAt !== undefined) missing.push('the failed task invented a next run')
+  }
+
+  // A bare delay is still a time: measured from the line that reported it.
+  const delayed = rows.find((r) => r.taskId === 'ota-sync-delayed')
+  if (!delayed) {
+    missing.push('no ota-sync-delayed task')
+  } else {
+    if (delayed.rescheduleSeconds !== 600) missing.push('reschedule_s=' + delayed.rescheduleSeconds)
+    if (delayed.rescheduledAt === undefined) missing.push('a delay produced no next-run time')
+    else {
+      const expected = delayed.endedAt + 600_000
+      if (Math.abs(delayed.rescheduledAt - expected) > 2000) {
+        missing.push('delay resolved to ' + new Date(delayed.rescheduledAt).toISOString())
+      }
+    }
   }
   // A task whose line threw: the exception is on the row, so nobody has to open the lines.
   const threw = rows.find((r) => r.taskId === 'ota-sync-threw')
