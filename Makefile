@@ -24,7 +24,8 @@ PLATFORM   ?= linux/amd64
 # them. Override on the command line: `make build TAG=release`.
 export REGISTRY PROJECT TAG
 
-.PHONY: help env build push release pull deploy logs down verify cert tls-up
+.PHONY: help env build push release pull deploy logs down verify cert tls-up \
+        py-env py-test py-build py-check py-publish-test py-publish
 
 # The address a browser will type. `make cert HOST=203.0.113.4` or
 # HOST=logs.example.com. Validated below before it reaches a shell: a hostname
@@ -51,6 +52,13 @@ help:
 	@echo '  HTTPS without a domain (reached by IP):'
 	@echo '    make cert HOST=1.2.3.4   self-signed certificate for that address'
 	@echo '    make tls-up              start the stack with nginx on 80/443'
+	@echo ''
+	@echo '  The Python client, packages/python-client:'
+	@echo '    make py-test         run its suite'
+	@echo '    make py-build        build the sdist and the wheel'
+	@echo '    make py-check        twine check, without uploading'
+	@echo '    make py-publish-test upload to TestPyPI, to rehearse'
+	@echo '    make py-publish      upload to PyPI. Permanent.'
 	@echo ''
 	@echo '  TAG=$(TAG)  REGISTRY=$(REGISTRY)  PROJECT=$(PROJECT)'
 
@@ -142,6 +150,62 @@ verify:
 	@sleep 5
 	@printf 'ingest  '; curl -fsS -o /dev/null -w '%{http_code}\n' "http://$(INGEST_ADDR)/health" || echo 'unreachable'
 	@printf 'console '; curl -fsS -o /dev/null -w '%{http_code}\n' "http://$(WEB_ADDR)/login" || echo 'unreachable'
+
+# ---------------------------------------------------------------------------
+# The Python client. Its own virtualenv, never the machine's interpreter: the
+# active one here is usually somebody's pyenv environment, and a logging library
+# has no business installing build tooling into it.
+# ---------------------------------------------------------------------------
+PY_VERSION ?= 3.14
+PY_DIR  := packages/python-client
+PY_VENV := $(PY_DIR)/.venv
+PY      := $(PY_VENV)/bin/python
+TWINE   := $(PY_VENV)/bin/twine
+
+# Creating is conditional, installing is not. `uv venv` refuses to overwrite an
+# existing environment, so an unconditional create made this target fail for
+# anyone who already had one — including the guards below, whose whole job is to
+# repair a venv that is missing a tool. `uv pip install` is idempotent, so
+# running it every time is free and keeps the venv matching pyproject.toml.
+py-env:
+	cd $(PY_DIR) && [ -d .venv ] || uv venv .venv --python $(PY_VERSION)
+	cd $(PY_DIR) && VIRTUAL_ENV=.venv uv pip install -e '.[dev,publish]'
+
+# Both guards, not just the interpreter: a .venv can exist without the publishing
+# tools in it — mine did — and `twine: not found` is a worse error than a slow
+# first run.
+$(PY) $(TWINE):
+	@$(MAKE) py-env
+
+py-test: $(PY)
+	cd $(PY_DIR) && .venv/bin/pytest tests -q
+
+# `rm -rf dist` first, every time. `twine upload dist/*` uploads whatever is
+# sitting there, so a stale wheel from older source goes out without complaint —
+# and a published version can never be replaced.
+py-build: $(PY)
+	rm -rf $(PY_DIR)/dist
+	cd $(PY_DIR) && uv build
+
+py-check: py-build $(TWINE)
+	$(TWINE) check $(PY_DIR)/dist/*
+
+py-publish-test: py-check
+	$(TWINE) upload -r testpypi $(PY_DIR)/dist/*
+	@echo ''
+	@echo 'Installing from TestPyPI needs the real index too, for websocket-client:'
+	@echo '  pip install --index-url https://test.pypi.org/simple/ \'
+	@echo '              --extra-index-url https://pypi.org/simple/ logerhub-client'
+
+# Publishes to the real PyPI, which cannot be undone: a version is never
+# replaced or deleted, and the name is claimed on the first upload. Hence the
+# confirmation — a target this short is otherwise one tab-completion away from
+# a release nobody meant to make.
+py-publish: py-check
+	@grep -m1 '^version' $(PY_DIR)/pyproject.toml
+	@ls -1 $(PY_DIR)/dist
+	@printf 'Publish the above to PyPI permanently? [y/N] ' && read ans && [ "$$ans" = y ]
+	$(TWINE) upload $(PY_DIR)/dist/*
 
 logs:
 	docker compose logs -f ingest web
