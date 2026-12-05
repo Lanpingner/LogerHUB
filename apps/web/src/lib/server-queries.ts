@@ -255,10 +255,39 @@ export interface TaskRow {
   exception?: { type?: string; message?: string }
   /** Lines under this task that carried an exception. More than one is itself a signal. */
   exceptions: number
+  /**
+   * When this job is due to run again, from `meta.task.reschedule_at`.
+   *
+   * A polling worker's job is often not finished-and-done but finished-and-queued-again,
+   * and the outcome column cannot express that: *this* run succeeded, and another is
+   * coming. Kept separate from the outcome for exactly that reason — they answer
+   * different questions, and folding a reschedule into "ok" loses the only part an
+   * operator asks about when a queue stops draining.
+   */
+  rescheduledAt?: number
+  /** The delay the job itself reported, in seconds, when it reported one rather than a
+   *  timestamp. Shown as given — a worker's `timeout 0` means something to its author. */
+  rescheduleSeconds?: number
   /** The newest line's message: for a finished job, usually its outcome. */
   lastMessage: string
   company?: string
   instance?: string
+}
+
+/** An epoch-millisecond value from whatever a worker wrote: ISO 8601, epoch ms, or
+ *  epoch seconds.
+ *
+ *  Seconds and milliseconds are told apart by magnitude, which is a heuristic and is
+ *  therefore bounded: anything below the year-2001 threshold in milliseconds is read as
+ *  seconds. The alternative — demanding one unit — would have the field silently ignored
+ *  by every worker that picked the other. */
+function parseWhen(value: unknown): number | undefined {
+  if (typeof value === 'string' && value !== '') {
+    const parsed = Date.parse(value)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined
+  return value < 1e12 ? value * 1000 : value
 }
 
 /** Every line carrying a task id. `task_id != ""` and not `task:*`, which compiles to a
@@ -346,6 +375,17 @@ export async function tasks(
       const reported = Number(declared.duration_ms)
       if (Number.isFinite(reported) && reported >= 0 && task.reportedMs === undefined) {
         task.reportedMs = reported
+      }
+      // A timestamp or a delay, whichever the worker speaks. Both are accepted because
+      // both appear in real logs: a scheduler that computes the next run writes the
+      // first, one that only knows "in 300 seconds" writes the second.
+      const at = parseWhen(declared.reschedule_at)
+      if (at !== undefined && task.rescheduledAt === undefined) task.rescheduledAt = at
+      const delay = Number(declared.reschedule_s ?? declared.reschedule_seconds)
+      if (Number.isFinite(delay) && delay >= 0 && task.rescheduleSeconds === undefined) {
+        task.rescheduleSeconds = delay
+        // A delay with no timestamp is still a time, measured from the line that said so.
+        if (task.rescheduledAt === undefined) task.rescheduledAt = row.ts + delay * 1000
       }
     }
     if (row.level === 'warn') task.warnings += 1
