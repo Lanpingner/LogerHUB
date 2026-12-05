@@ -277,7 +277,16 @@ One entry per connection open, close and error, all with `kind: 'ws'` under `met
 
 Every entry also carries whatever dimensions the logger carries, including `instance` — so a socket is attributable to the replica that served it without any ws-specific configuration. See [Instance identity](#instance-identity) below.
 
-`messages: 'meta'` adds an entry per frame with its size and direction; `payload` also captures the body, redacted and capped by `maxPayloadBytes` (default 2048) — and only when it parses as JSON, since nothing else can be redacted by key. Frame entries are logged at `debug`, one per frame in each direction: on a chatty socket that is a large multiple of your request volume.
+`messages: 'meta'` adds an entry per frame with its size and direction; `payload` also captures the body, redacted and capped by `maxPayloadBytes` (default 2048) — and only when it parses as JSON, since nothing else can be redacted by key.
+
+**Frame entries are logged at `debug`**, one per frame in each direction, while open, close and error are `info`. On a chatty socket that is a large multiple of your request volume, so there are two ways to stop them reaching the gateway:
+
+```js
+log.instrumentWs(wss, { messages: 'none' })   // never recorded — nothing is built or redacted
+createLogger({ /* ... */, level: 'info' })    // recorded, then filtered before the queue
+```
+
+The first is cheaper and the second keeps them available to the local console. Note that **nothing else reaches them**: this instrumentation writes through the native `log()`, so no `logging`-style handler, no `console` setting and no `DEBUG` value can filter what it sends. Only `level` / `LOGERHUB_LEVEL` can.
 
 Outbound frames are counted by wrapping `send`, because `ws` emits no event for them. The original is always called: the instrumentation never replaces your own listeners, and a failure to log never stops a frame or breaks a socket.
 
