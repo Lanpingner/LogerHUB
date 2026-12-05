@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from .batcher import Batcher
+from .console import SYSLOG_SEVERITY
 from .protocol import now_ts, wire_level
 from .redact import redact, safe_json, truncate_json
 from .spool import Spool, open_spool
@@ -167,6 +168,7 @@ class _Core:
         spool_mode: str,
         redact_keys: tuple[str, ...],
         max_meta_bytes: int,
+        send_threshold: int | None,
         on_error: Callable[[Exception], None],
         console: Callable[[dict[str, Any]], None] | None,
     ) -> None:
@@ -175,6 +177,8 @@ class _Core:
         self.spool_mode = spool_mode
         self.redact_keys = redact_keys
         self.max_meta_bytes = max_meta_bytes
+        #: Syslog severity at or below which an entry is sent. `None` sends everything.
+        self.send_threshold = send_threshold
         self.on_error = on_error
         self.console = console
 
@@ -214,11 +218,21 @@ class _Core:
                 reduced = truncate_json(redact(meta, self.redact_keys), self.max_meta_bytes)
                 if reduced is not None:
                     entry["meta"] = reduced
+            # The console first, then the send threshold. Deliberately that order: it is
+            # what makes `level="info"` with `DEBUG=7` useful — noisy debug on your
+            # terminal while the archive stays clean. Filtering before the print would
+            # make the two settings fight instead of compose.
             if self.console is not None:
                 try:
                     self.console(entry)
                 except Exception as e:
                     self.on_error(e)
+            if self.send_threshold is not None:
+                if SYSLOG_SEVERITY.get(level, SYSLOG_SEVERITY["info"]) > self.send_threshold:
+                    # Not counted as a drop. `droppedSinceLast` means "the queue overflowed
+                    # and lines were lost", which an operator should act on; mixing a
+                    # configured filter into it would make that number meaningless.
+                    return
             self.batcher.add(entry)
             self._ensure_sender()
         except Exception as e:
@@ -642,8 +656,10 @@ def create_logger(
     batch_max_queue: int = 10_000,
     tls_verify: bool = True,
     ca_file: str | None = None,
+    level: str | int | None = None,
     console: bool | Callable[[dict[str, Any]], None] | None = None,
     console_level: str | int | None = None,
+    console_color: bool | None = None,
     on_error: Callable[[Exception], None] | None = None,
     register_atexit: bool = True,
 ) -> Logger:
@@ -664,7 +680,12 @@ def create_logger(
     # `console` left unset means "let the environment decide", so `DEBUG=6 python app.py`
     # turns on a filtered local echo with no code change — which is the point of having an
     # env var at all. Passing `console=True/False` in code still wins over it.
-    from .console import level_from_env, parse_console_level, printer_for, wants_console
+    from .console import level_from_env, parse_console_level, printer_for, send_level_from_env, wants_console
+
+    # What reaches the gateway. Unlike the console threshold, a line below this is *gone* —
+    # not echoed somewhere else, not in the archive. Hence the default of None, meaning
+    # send everything: a logging client should not quietly decide what is not worth keeping.
+    send_threshold = parse_console_level(level) if level is not None else send_level_from_env()
 
     printer: Callable[[dict[str, Any]], None] | None = None
     if callable(console):
@@ -680,7 +701,7 @@ def create_logger(
             # Unset: on only if the environment said something, and off if it said off.
             threshold = explicit if explicit is not None else (from_env if wants_console() else None)
         if threshold is not None:
-            printer = printer_for(threshold)
+            printer = printer_for(threshold, colour=console_color)
 
     batcher = Batcher(max_entries=batch_max_entries, max_ms=batch_max_ms, max_queue=batch_max_queue)
 
@@ -705,6 +726,7 @@ def create_logger(
         spool_mode=spool_mode if spool_mode in ("on-failure", "always") else "on-failure",
         redact_keys=tuple(redact_keys),
         max_meta_bytes=max_meta_bytes,
+        send_threshold=send_threshold,
         on_error=report,
         console=printer,
     )
