@@ -70,6 +70,10 @@ export const FIELDS = {
    *  queue message. The same role as `trace` and queried the same way; a trace spans
    *  services, a task is one job's own lines. */
   task: { kind: 'meta', label: 'task_id', numeric: false, help: 'Task id: groups the lines of one job' },
+  /** A declared outcome, from `meta.task.ok` or `meta.mcp.ok`. Only a line that said so
+   *  has it — which is the point: `ok:false` finds what actually reported failing, where
+   *  `level:error` finds what happened to be logged loudly. */
+  ok: { kind: 'meta', label: 'ok', numeric: false, help: 'true or false: a declared outcome' },
   instance: { kind: 'meta', label: 'instance', numeric: false, help: 'Server instance' },
 
   kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request, mcp or ws' },
@@ -417,6 +421,7 @@ const SUGGESTED_VALUES: Partial<Record<FieldName, string[]>> = {
   role: ['server', 'client'],
   event: ['open', 'message', 'close', 'error'],
   direction: ['in', 'out'],
+  ok: ['true', 'false'],
   // 1006 first after the normal closes: it means the socket died without a close
   // frame, which is the one close an operator is usually hunting for.
   code: ['1000', '1001', '1006', '1011', '1012', '1013', '>=4000'],

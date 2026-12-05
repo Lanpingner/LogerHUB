@@ -20,8 +20,20 @@ export type Kind = (typeof KINDS)[number]
  */
 export const META_SECTION: Record<Kind, string> = { request: 'http', mcp: 'mcp', ws: 'ws' }
 
-/** Every `meta` section a structured kind uses, for code that must look in all of them. */
-export const META_SECTIONS: string[] = [...new Set(Object.values(META_SECTION))]
+/**
+ * Sections that hold structured fields without being a kind of their own.
+ *
+ * `task` is one: a worker's lines are ordinary log lines — they declare no kind — but the
+ * finish line can carry `meta.task = { ok, status, result, duration_ms }` to say how the
+ * job ended. That is a fact worth promoting and filtering on, and inventing a `task` kind
+ * to hold it would mean every line of a job had to claim one.
+ */
+export const EXTRA_META_SECTIONS: string[] = ['task']
+
+/** Every `meta` section that holds structured fields, for code that must look in all. */
+export const META_SECTIONS: string[] = [
+  ...new Set([...Object.values(META_SECTION), ...EXTRA_META_SECTIONS]),
+]
 
 export const HELLO_DEFAULTS = {
   maxEntriesPerBatch: 500,

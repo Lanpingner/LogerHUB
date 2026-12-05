@@ -35,7 +35,12 @@ describe('the kinds a log entry may declare', () => {
     // this mapping; a kind missing from it would be searchable in neither.
     expect(KINDS.every((k) => typeof META_SECTION[k] === 'string' && META_SECTION[k] !== '')).toBe(true)
     expect(META_SECTION.request).toBe('http') // predates kinds, and reads better than meta.request
-    expect([...META_SECTIONS].sort()).toEqual(['http', 'mcp', 'ws'])
+    // Every kind's section, plus the sections that hold structured fields without being a
+    // kind. `task` is one: a worker's lines declare no kind, and only its finish line says
+    // how the job ended — inventing a kind to carry that would make every line of a job
+    // claim one.
+    expect([...META_SECTIONS].sort()).toEqual(['http', 'mcp', 'task', 'ws'])
+    expect(KINDS.map((k) => META_SECTION[k]).every((section) => META_SECTIONS.includes(section))).toBe(true)
   })
 })
 
@@ -161,5 +166,40 @@ describe('WebSocket query fields', () => {
     expect(codes).toContain('1006') // the abnormal close, which is what people hunt for
     expect(suggest('direction:', 10, { services: [], envs: [] }).map((s) => s.label)).toEqual(['in', 'out'])
     expect(suggest('event:', 6, { services: [], envs: [] }).map((s) => s.label)).toEqual(['open', 'message', 'close', 'error'])
+  })
+})
+
+
+describe('a declared outcome', () => {
+  test('ok compiles to a metadata filter', () => {
+    // `level:error` finds what was logged loudly; `ok:false` finds what reported failing.
+    // A worker that logs its outcome at info level — most do — is invisible to the first.
+    expect(compile(parse('ok:false').query).logql).toContain('| ok = "false"')
+    expect(compile(parse('task:import-42 ok:false').query).logql).toContain('| task_id = "import-42"')
+  })
+
+  test('it matches a live row whichever section declared it', () => {
+    const base = { service: 's', env: 'e', level: 'info', msg: 'Finished Task', dims: {} }
+    const task: Candidate = { ...base, meta: { task: { ok: false, result: 1 } } }
+    const mcp: Candidate = { ...base, meta: { kind: 'mcp', mcp: { tool: 't', ok: false } } }
+    for (const row of [task, mcp]) {
+      expect(matches(row, parse('ok:false').query)).toBe(true)
+      expect(matches(row, parse('ok:true').query)).toBe(false)
+    }
+  })
+
+  test('a line that declared nothing matches neither true nor false', () => {
+    // Absent is not false. A worker that never reported an outcome has not succeeded and
+    // has not failed, and counting its silence either way would be a fabrication.
+    const quiet: Candidate = {
+      service: 's', env: 'e', level: 'info', msg: 'Starting work item', dims: {},
+      meta: { task: { } },
+    }
+    expect(matches(quiet, parse('ok:false').query)).toBe(false)
+    expect(matches(quiet, parse('ok:true').query)).toBe(false)
+  })
+
+  test('autocomplete offers both values', () => {
+    expect(suggest('ok:', 3, { services: [], envs: [] }).map((s) => s.label)).toEqual(['true', 'false'])
   })
 })

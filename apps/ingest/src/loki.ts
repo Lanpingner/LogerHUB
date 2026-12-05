@@ -55,6 +55,12 @@ export const METADATA_FROM_META = {
   // call and a socket rather than three near-identical field names doing it separately.
   // `payload` and `reason` are absent — free text, unbounded, and no use as a filter.
   ws: ['event', 'role', 'connection_id', 'path', 'direction', 'code', 'duration_ms'],
+  // `task` is a section without a kind: a worker's lines are ordinary log lines, and only
+  // its finish line declares how the job ended. Promoted so `ok:false` finds the jobs that
+  // *reported* failing — which is a different and better question than `level:error`,
+  // which finds the ones that happened to be logged loudly. A worker that logs its outcome
+  // at info level, as most do, is invisible to the second and obvious to the first.
+  task: ['ok', 'status', 'result', 'duration_ms'],
 } as const
 
 /**

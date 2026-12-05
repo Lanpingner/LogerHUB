@@ -353,6 +353,28 @@ upWss.close()
 await new Promise((resolve_) => wsHttp.close(resolve_))
 await new Promise((resolve_) => upHttp.close(resolve_))
 
+// Two tasks that declare how they ended, at info level — which is how a worker normally
+// reports an outcome, and exactly the case that reading log levels gets wrong.
+log.log('info', 'Finished Task 10462855 with result 0', {
+  dims: { task_id: 'ota-sync-ok', company_id: 'acme' },
+  meta: { logger: 'SystaskObject', task: { ok: true, result: 0, duration_ms: 12_000 } },
+})
+log.log('info', 'Finished Task 10464854 with result 1', {
+  dims: { task_id: 'ota-sync-failed', company_id: 'acme' },
+  meta: { logger: 'SystaskObject', task: { ok: false, result: 1, duration_ms: 3_400 } },
+})
+
+// A task whose line threw: no declared outcome, so it reads as errored, and the page
+// shows the exception's type and message as the reason rather than sending anyone to the
+// lines to find it.
+log.error('Upload Availability failed', {
+  dims: { task_id: 'ota-sync-threw', company_id: 'acme' },
+  meta: {
+    logger: 'SLMWebsiteCommunicator',
+    error: { type: 'ConnectionResetError', message: 'the OTA closed the connection', stack: 'ConnectionResetError: …' },
+  },
+})
+
 await log.flush()
 await until(() => pushed.length > 0, 'loki push')
 
@@ -458,16 +480,18 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
  * assertions pin it, and a bare 12 told the next reader nothing about what would change
  * it — the WebSocket work added five lines and broke all three at once.
  *   9 requests + 1 error + 1 404 + 1 500               = 12 http
+ *   two task finish lines declaring an outcome          =  2 plain log lines
+ *   one task line carrying an exception                 =  1 plain log line
  *   open + one frame + close on the accepted socket     =  3 ws
  *   open + close on the dialled socket                  =  2 ws
  *   the Python client's plain, two task and secret lines =  4 py (0 when skipped) */
-const HTTP_LINES = 12
+const HTTP_LINES = 15
 const WS_LINES = 5
 const PYTHON_LINES = pythonRan ? 4 : 0
 const TOTAL_LINES = HTTP_LINES + WS_LINES + PYTHON_LINES
-/* Error-LEVEL lines, which is a different measurement from the 5xx count: one from the TS
- * client's `log.error`, one from the Python client's. */
-const ERROR_LINES = 1 + (pythonRan ? 1 : 0)
+/* Error-LEVEL lines, which is a different measurement from the 5xx count: two from the TS
+ * client (`card declined` and the task line that threw) and one from the Python client. */
+const ERROR_LINES = 2 + (pythonRan ? 1 : 0)
 /* Distinct `instance` dimensions. The TS client resolves the machine's hostname; the
  * Python one is pinned to py-verify-1 so these assertions do not depend on the name of the
  * machine running the suite. */
@@ -570,7 +594,15 @@ for (const [term, expected] of [['task:nightly-import', 10], ['trace:tr-acme', 6
 // here is a place the two clients could have disagreed on the wire: the timestamp format,
 // the dims shape, the kind, the redaction.
 if (pythonRan) {
-  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('instance:py-verify-1'), (b) => {
+  // `ok:false` is the query the Outcome column is built on, and it has to filter
+// server-side: a declared failure is promoted metadata, not a line the console scans.
+await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('ok:false'), (b) => {
+  const rows = b.rows ?? []
+  if (rows.length !== 1) return ['ok:false matched ' + rows.length + ' rows, wanted 1']
+  return rows[0].taskId === 'ota-sync-failed' ? [] : ['ok:false matched ' + rows[0].taskId]
+})
+
+await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('instance:py-verify-1'), (b) => {
     const rows = b.rows ?? []
     const missing = []
     if (rows.length !== 4) return ['python rows=' + rows.length + ', wanted 4']
@@ -631,12 +663,46 @@ await api('/api/tasks?range=24h&limit=5000', (b) => {
   if (nightly.durationMs !== nightly.endedAt - nightly.startedAt) missing.push('duration does not match the bounds')
   if (!nightly.services.includes('public-api')) missing.push('services=' + JSON.stringify(nightly.services))
 
+  // A declared outcome beats a level guess, which is the whole point: both of these are
+  // info-level lines, so anything reading levels would call the failed one clean.
+  const ok = rows.find((r) => r.taskId === 'ota-sync-ok')
+  const failed = rows.find((r) => r.taskId === 'ota-sync-failed')
+  if (!ok || !failed) {
+    missing.push('the declared-outcome tasks are missing')
+  } else {
+    if (ok.outcome !== 'ok') missing.push('ota-sync-ok outcome=' + ok.outcome + ', wanted ok')
+    if (failed.outcome !== 'failed') missing.push('ota-sync-failed outcome=' + failed.outcome + ', wanted failed')
+    if (failed.errors !== 0) missing.push('the failed task logged no error line, so errors should be 0')
+    if (failed.result !== '1') missing.push('result=' + failed.result + ', wanted "1"')
+    // The job's own measure, not the gap between its first and last line (one line: 0ms).
+    if (failed.durationMs !== 3400) missing.push('durationMs=' + failed.durationMs + ', wanted the reported 3400')
+    if (!failed.components.includes('SystaskObject')) missing.push('components=' + JSON.stringify(failed.components))
+  }
+  // A task whose line threw: the exception is on the row, so nobody has to open the lines.
+  const threw = rows.find((r) => r.taskId === 'ota-sync-threw')
+  if (!threw) {
+    missing.push('no ota-sync-threw task')
+  } else {
+    if (threw.outcome !== 'errored') missing.push('threw outcome=' + threw.outcome + ', wanted errored')
+    if (threw.exceptions !== 1) missing.push('exceptions=' + threw.exceptions + ', wanted 1')
+    if (threw.exception?.type !== 'ConnectionResetError') {
+      missing.push('exception type=' + threw.exception?.type)
+    }
+    if (threw.exception?.message !== 'the OTA closed the connection') {
+      missing.push('exception message=' + threw.exception?.message)
+    }
+  }
+  // nightly-import declared nothing but logged an error: the weaker claim.
+  if (nightly.outcome !== 'errored') missing.push('nightly-import outcome=' + nightly.outcome + ', wanted errored')
+
   if (pythonRan) {
     const pyTask = rows.find((r) => r.taskId === 'py-task-1')
     if (!pyTask) missing.push('no py-task-1 task from the Python client')
     else {
       if (pyTask.lines !== 2) missing.push('py-task-1 lines=' + pyTask.lines + ', wanted 2')
       if (pyTask.warnings !== 1) missing.push('py-task-1 warnings=' + pyTask.warnings + ', wanted 1')
+      // It declared nothing and logged no error: "said nothing", never "succeeded".
+      if (pyTask.outcome !== 'unknown') missing.push('py-task-1 outcome=' + pyTask.outcome + ', wanted unknown')
     }
   }
   return missing

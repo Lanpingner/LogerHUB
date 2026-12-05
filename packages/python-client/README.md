@@ -85,6 +85,61 @@ Two more things that turn a row from "10 lines" into something you can act on:
   failed" a query instead of a read. A `print()` is not captured at all — only `logging`
   records and `log.*` calls are.
 
+### Saying whether a task failed
+
+The Tasks page shows an outcome per job, and the only reliable source for it is the job
+itself. Put it on the finish line:
+
+```python
+job = log.child(dims={"task_id": str(work_item_id)})
+job.info("Starting work item", meta={"param": 3557898})
+...
+job.info(
+    f"Finished Task {work_item_id} with result {result}",
+    meta={"task": {"ok": result == 0, "result": result, "duration_ms": elapsed_ms}},
+)
+```
+
+| Field | |
+|---|---|
+| `ok` | `True`/`False`. The one that decides the column. |
+| `result` | Whatever your worker calls it — `0`, `1`, `"skipped"`. Shown next to the outcome. |
+| `status` | A string alternative to `ok`; `ok`/`success`/`succeeded` read as success, anything else as failure. |
+| `duration_ms` | The job's own measure, preferred over the gap between its first and last line. |
+
+**Why not just log the failure at `error` level?** Because most workers do not. A line
+reading `Info[SystaskObject] Finished Task 10464854 with result 1` is a failed job logged
+at info, and anything inferring the outcome from log levels calls it a success. LogerHUB
+made that exact substitution once already — the old HTTP success rate used log level and
+counted a 500 logged at info as a win — which is why the page asks the job instead.
+
+Without a declared outcome a task reads **errored** if any line was logged at error level,
+and **“said nothing”** otherwise — deliberately not *succeeded*, because a job that never
+reported has only not complained. `ok:false` in the explorer finds exactly the jobs that
+reported failing.
+
+### Showing why it failed
+
+A row that says "failed" and nothing else sends you to the lines to find out why. Log the
+exception and the reason appears on the row itself:
+
+```python
+try:
+    upload_availability(property_id)
+except Exception:
+    job.exception("Upload Availability failed")   # type, message and stack
+    job.info("Finished Task", meta={"task": {"ok": False, "result": 1}})
+```
+
+`log.exception()` and the `logging` handler's `exc_info` both write
+`meta.error = {type, message, stack}`, which the Tasks page reads into its **Why** column:
+`ConnectionResetError: the OTA closed the connection`. The stack stays in the entry for
+when you open it.
+
+A logged exception alone marks the task **errored**, not failed — a job can throw, catch,
+retry and finish fine, so only `meta.task.ok` settles it. Both together is the useful
+combination: the outcome says what happened, the exception says why.
+
 ## Levels
 
 Python's names and the wire's differ, so both spellings work and map to one wire level:
