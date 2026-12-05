@@ -4,6 +4,13 @@ import { minutesFor } from '../../../lib/tokens'
 
 export const dynamic = 'force-dynamic'
 
+/** A positive finite epoch-millisecond value, or undefined. */
+function numeric(raw: string | null): number | undefined {
+  if (raw === null) return undefined
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : undefined
+}
+
 export async function GET(req: Request) {
   if (!(await activeOperator())) return new Response('unauthorised', { status: 401 })
   const url = new URL(req.url)
@@ -17,6 +24,9 @@ export async function GET(req: Request) {
     service: url.searchParams.get('service') || undefined,
     env: url.searchParams.get('env') || undefined,
     level: url.searchParams.get('level') || undefined,
+    // Epoch milliseconds, and only honoured as a pair: half a window is not one.
+    startMs: numeric(url.searchParams.get('start')),
+    endMs: numeric(url.searchParams.get('end')),
   })
 
   // Under six hours the hourly counters are too coarse to show a shape, so the
