@@ -55,7 +55,35 @@ job.info("finished", meta={"rows": 10_412})
 logging.getLogger("importer").info("started", extra={"task_id": "nightly-import"})
 ```
 
-In the console, the **Related** tab on any of those lines links to all of them. `task:nightly-import` is the query. `trace_id` works identically and is the one to use when the work crosses services: a trace spans services, a task is one unit of work's own lines.
+Every one of those lines becomes a row on the console's **Tasks** page: when the job started, when it ended, how long it took, how many lines it wrote, which components took part, and whether anything failed. Clicking a row gives you that job's lines, in order. `task:nightly-import` is the same thing as a query, and the inspector's **Related** tab links from any single line to all the others sharing the id.
+
+**Started** and **Ended** are the first and last line *logged* under the id — for a worker that logs a start and a finish, those are the job's own bounds; for one that does not, they are bounds on it.
+
+`trace_id` works identically and is the one to use when the work crosses services: a trace spans services, a task is one unit of work's own lines.
+
+### Making a task row worth reading
+
+The task id is usually known at the top of a worker loop, while the lines come from components further down that have no idea a job exists. Two ways to bridge that:
+
+```python
+# Pass the child logger down. Explicit, and it touches every component signature.
+job = log.child(dims={"task_id": str(work_item_id)})
+upload_availability(communicator, job)
+```
+
+```python
+# Or, through `logging`, per call — no plumbing, one keyword.
+logging.getLogger("SLMWebsiteProcessor").info("Starting work item", extra={"task_id": wid})
+```
+
+Two more things that turn a row from "10 lines" into something you can act on:
+
+- **Use the component as the logger name.** `logging.getLogger("SLMWebsiteProcessor")`
+  arrives as `meta.logger` and fills the Tasks page's Components column; baked into the
+  message string it is only free-text searchable.
+- **Put the outcome in `meta`.** `meta={"result": 0}` on the finish line makes "which jobs
+  failed" a query instead of a read. A `print()` is not captured at all — only `logging`
+  records and `log.*` calls are.
 
 ## Levels
 
