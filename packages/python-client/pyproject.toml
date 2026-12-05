@@ -11,6 +11,10 @@ readme = "README.md"
 # supported into 2027, so it is the floor worth paying for. Nothing newer is used.
 requires-python = ">=3.10"
 license = { text = "MIT" }
+# Shipped in the sdist and the wheel, not merely declared. The sibling npm package has
+# carried a LICENSE since it shipped; this one claimed MIT in its metadata with no licence
+# text behind it, which tells a user they may use it under terms the artefact never stated.
+license-files = ["LICENSE"]
 keywords = ["logging", "observability", "loki", "logerhub"]
 classifiers = [
   "Intended Audience :: Developers",
@@ -26,6 +30,14 @@ classifiers = [
 # client, and owning RFC 6455 masking and the close handshake is not a trade worth
 # making for a library whose job is to never break the program it logs for.
 dependencies = ["websocket-client>=1.7"]
+
+# Without these the PyPI page has no link back to the source or the issue tracker, which
+# for a logging client people are trusting with their data is most of what they would look
+# for before installing it.
+[project.urls]
+Homepage = "https://github.com/Lanpingner/LogerHUB/tree/main/packages/python-client#readme"
+Repository = "https://github.com/Lanpingner/LogerHUB"
+Issues = "https://github.com/Lanpingner/LogerHUB/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "websockets>=12"]

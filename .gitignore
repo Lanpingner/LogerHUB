@@ -23,3 +23,6 @@ deploy/certs/
 
 # Python client dev environments, created with `uv venv`.
 packages/python-client/.venv*/
+
+# Built Python distributions; `uv build` regenerates them.
+packages/python-client/dist/
