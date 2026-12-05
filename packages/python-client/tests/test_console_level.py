@@ -8,9 +8,11 @@ from logerhub import create_logger
 from logerhub.console import (
     MOST_VERBOSE,
     SYSLOG_SEVERITY,
+    addresses_us,
     level_from_env,
     parse_console_level,
     printer_for,
+    resolve_env,
     wants_console,
 )
 from stub_gateway import StubGateway
@@ -69,23 +71,39 @@ class TestTheEnvironment:
         assert level_from_env({"DEBUG": "6"}) == 6
 
     def test_nothing_set_is_distinguishable_from_set_to_off(self):
-        # `DEBUG=off` means "no console"; an unset variable means "nobody said", and the
-        # two have to lead to different behaviour or `off` cannot turn anything off.
+        # `off` means "no console"; an unset variable means "nobody said", and the two have
+        # to lead to different behaviour or `off` cannot turn anything off. Shown on the
+        # namespaced variable, since `DEBUG=off` is now read as somebody else's boolean.
         assert level_from_env({}) is None and wants_console({}) is False
-        assert level_from_env({"DEBUG": "off"}) is None and wants_console({"DEBUG": "off"}) is True
+        off = {"LOGERHUB_CONSOLE_LEVEL": "off"}
+        assert level_from_env(off) is None and wants_console(off) is True
 
-    def test_a_django_style_debug_1_lands_on_fatal_only(self):
-        # The collision worth documenting rather than hiding: on the syslog scale 1 is
-        # `alert`, so an app that uses DEBUG as a boolean gets a near-silent console. The
-        # README says to use LOGERHUB_CONSOLE_LEVEL there. Pinned so the behaviour is a
-        # decision rather than a surprise.
-        assert level_from_env({"DEBUG": "1"}) == 1
-        printed: list[dict] = []
-        printer_for(1)({"level": "info", "msg": "x"})
-        assert printed == []
+    @pytest.mark.parametrize("value", ["True", "true", "1", "0", "false", "off", "on", "yes", "no"])
+    def test_a_boolean_looking_debug_is_somebody_elses_variable(self, value):
+        """`DEBUG` is not ours, and half the Python world sets it as a boolean.
 
-    def test_debug_true_is_handled_as_a_boolean_not_a_number(self):
-        assert level_from_env({"DEBUG": "True"}) == MOST_VERBOSE
+        Reading `DEBUG=True` as "verbosity 7" would mean an app that merely has Django's
+        DEBUG in its environment starts echoing every line — with its dims and meta — to
+        stderr, a second destination for the data that nobody chose. So a boolean-looking
+        value is treated as not addressed to us and the console stays off.
+        """
+        assert addresses_us("DEBUG", value) is False
+        assert resolve_env({"DEBUG": value}) == (False, None)
+
+    @pytest.mark.parametrize("value,expected", [("6", 6), ("7", 7), ("2", 2), ("info", 6), ("WARN", 4)])
+    def test_an_unambiguous_debug_is_read(self, value, expected):
+        # What was actually asked for still works: a level name, or a number from 2 to 7.
+        assert resolve_env({"DEBUG": value}) == (True, expected)
+
+    def test_the_namespaced_variable_takes_booleans_because_it_can_only_be_ours(self):
+        assert resolve_env({"LOGERHUB_CONSOLE_LEVEL": "true"}) == (True, MOST_VERBOSE)
+        assert resolve_env({"LOGERHUB_CONSOLE_LEVEL": "off"}) == (True, None)
+        # And a fatal-only console, which `DEBUG=1` can no longer reach, is still sayable.
+        assert resolve_env({"LOGERHUB_CONSOLE_LEVEL": "1"}) == (True, 1)
+        assert resolve_env({"LOGERHUB_CONSOLE_LEVEL": "fatal"}) == (True, 2)
+
+    def test_the_namespaced_variable_wins_over_an_unrelated_debug(self):
+        assert resolve_env({"DEBUG": "True", "LOGERHUB_CONSOLE_LEVEL": "info"}) == (True, 6)
 
 
 class TestFiltering:
@@ -147,6 +165,19 @@ class TestThroughTheLogger:
         try:
             log.info("quiet")
             assert capsys.readouterr().err == ""
+        finally:
+            log.close(timeout=2)
+
+    def test_an_unrelated_django_debug_does_not_start_echoing(self, gateway, monkeypatch, capsys):
+        # The security review's finding, as a test: having DEBUG=True in the environment
+        # for another framework must not turn this library into a second log destination.
+        log = self.build(gateway, monkeypatch, env={"DEBUG": "True"})
+        try:
+            log.error("would have leaked to stderr", meta={"company_id": "acme"})
+            assert capsys.readouterr().err == ""
+            # And it still reached the gateway, which is where it was meant to go.
+            assert log.flush(timeout=5) is True
+            assert [e["msg"] for e in gateway.entries()] == ["would have leaked to stderr"]
         finally:
             log.close(timeout=2)
 

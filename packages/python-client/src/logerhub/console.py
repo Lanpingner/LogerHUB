@@ -42,6 +42,22 @@ _FALSEY = {"false", "no", "off", "none", "silent"}
 #: for its own purposes can set this without arguing with it.
 ENV_VARS = ("LOGERHUB_CONSOLE_LEVEL", "DEBUG")
 
+#: `DEBUG` is not ours. Half the Python world sets it as a boolean — Django's is the
+#: obvious one — and a value like `True` or `1` is addressed to that framework, not to
+#: this library. Reading it as a verbosity would mean an app that merely *has* `DEBUG=True`
+#: in its environment suddenly echoes every log line, with its dims and meta, to stderr:
+#: a second destination for the data that nobody chose.
+#:
+#: So from the bare `DEBUG`, only an unambiguous level is accepted — a name, or a number
+#: from 2 to 7. A boolean-looking value is treated as "not addressed to us" and leaves the
+#: console alone. `LOGERHUB_CONSOLE_LEVEL` takes everything, booleans included, because
+#: that name can only have been set for this.
+#:
+#: The cost: `DEBUG=0` and `DEBUG=1` no longer reach a fatal-only console. Nobody wants
+#: one, and `LOGERHUB_CONSOLE_LEVEL=fatal` still says it.
+_AMBIGUOUS_IN_DEBUG = {"0", "1", *_TRUTHY, *_FALSEY}
+UNAMBIGUOUS_DEBUG_MIN = 2
+
 #: Everything. The default when the console is switched on in code without a level.
 MOST_VERBOSE = 7
 
@@ -78,23 +94,46 @@ def parse_console_level(value: object) -> int | None:
         return None
 
 
-def level_from_env(environ: Mapping[str, str] | None = None) -> int | None:
-    """The console threshold the environment asks for, if any."""
+def addresses_us(name: str, value: str) -> bool:
+    """Whether this variable's value was set for us.
+
+    Always true for the namespaced variable. For the bare `DEBUG`, true only when the
+    value is an unambiguous level — see `_AMBIGUOUS_IN_DEBUG`.
+    """
+    if name != "DEBUG":
+        return True
+    return value.strip().lower() not in _AMBIGUOUS_IN_DEBUG
+
+
+def resolve_env(environ: Mapping[str, str] | None = None) -> tuple[bool, int | None]:
+    """`(addressed, threshold)` from the environment.
+
+    `addressed` is whether a variable spoke to this library at all, and is separate from
+    the threshold so that `LOGERHUB_CONSOLE_LEVEL=off` can mean "no console" rather than
+    being indistinguishable from nothing being set.
+    """
     env = environ if environ is not None else os.environ
     for name in ENV_VARS:
-        if name in env:
-            return parse_console_level(env[name])
-    return None
+        if name not in env:
+            continue
+        raw = env[name]
+        if not addresses_us(name, raw):
+            # Someone else's DEBUG. Keep looking rather than returning: an explicit
+            # LOGERHUB_CONSOLE_LEVEL is checked first anyway, so this simply falls through
+            # to "nothing was said".
+            continue
+        return True, parse_console_level(raw)
+    return False, None
+
+
+def level_from_env(environ: Mapping[str, str] | None = None) -> int | None:
+    """The console threshold the environment asks for, if any."""
+    return resolve_env(environ)[1]
 
 
 def wants_console(environ: Mapping[str, str] | None = None) -> bool:
-    """Whether the environment mentions a console level at all, however it is set.
-
-    Separate from the level itself so that `DEBUG=off` can mean "no console" rather than
-    being indistinguishable from "nothing was set".
-    """
-    env = environ if environ is not None else os.environ
-    return any(name in env for name in ENV_VARS)
+    """Whether the environment said anything about the console, addressed to us."""
+    return resolve_env(environ)[0]
 
 
 def printer_for(threshold: int) -> Any:

@@ -272,9 +272,8 @@ because it is the only standard one, and names work too:
 | `4` | warn, error, fatal | |
 | `3` | error, fatal | |
 | `2` and below | fatal | |
-| `off`, `false`, `no` | nothing | |
-| `true`, `yes`, `on` | everything | because `DEBUG=true` is as common as `DEBUG=6` |
 | `info`, `warn`, `error`, `fatal`, `debug` | from that level up | `warning` and `critical` also work |
+| `true`, `1`, `off`, `false`, `0`, … | **ignored** | see below |
 
 **`5` excludes info.** syslog's 5 is `notice`, which it ranks above `info` — faithful to
 the standard and the one value on the scale that surprises people. Use `6`.
@@ -283,17 +282,30 @@ the standard and the one value on the scale that surprises people. Use `6`.
 having one: the terminal is for whoever is watching it now, and the archive is for the
 question nobody has asked yet. There is no setting here that drops lines from LogerHUB.
 
-Two variables, checked in this order:
+### `DEBUG` is not this library's variable
+
+Half the Python world sets `DEBUG` as a boolean — Django's is the obvious one — and that
+value is addressed to *that* framework. If this library read `DEBUG=True` as "verbosity
+7", an app that merely has Django's setting in its environment would start echoing every
+line, with its dimensions and metadata, to stderr: a second destination for the data that
+nobody chose.
+
+So from the bare `DEBUG`, **only an unambiguous level is accepted** — a level name, or a
+number from 2 to 7. Anything boolean-looking (`true`, `false`, `yes`, `no`, `on`, `off`,
+`0`, `1`) is treated as somebody else's and leaves the console alone.
 
 ```bash
-LOGERHUB_CONSOLE_LEVEL=info     # wins
-DEBUG=6                         # read when the above is absent
+DEBUG=6                       # read: info and higher
+DEBUG=info                    # read
+DEBUG=True                    # ignored, console stays off
+LOGERHUB_CONSOLE_LEVEL=true   # everything — this name can only be ours
+LOGERHUB_CONSOLE_LEVEL=off    # explicitly nothing
+LOGERHUB_CONSOLE_LEVEL=fatal  # the fatal-only console DEBUG=1 can no longer reach
 ```
 
-**If your app already uses `DEBUG` as a boolean, use `LOGERHUB_CONSOLE_LEVEL`.** Django and
-friends treat `DEBUG=1` as "debug on"; on the syslog scale 1 is `alert`, so it gives you a
-near-silent console — the opposite of what was meant. `DEBUG=true` is handled as the
-boolean it looks like, but `DEBUG=1` is a valid number and is read as one.
+`LOGERHUB_CONSOLE_LEVEL` is checked first and takes any value, including the booleans,
+because that name can only have been set for this. It is the one to use in a deploy file
+that already carries a `DEBUG`.
 
 In code, either explicitly:
 
