@@ -26,7 +26,20 @@ describe('built package', () => {
   // Pinned so the surface only grows on purpose. The two constants are here because
   // `headerAllowlist` replaces the default rather than extending it: without an export, every
   // caller adding one header copies our seven into their code, where they stop tracking ours.
-  const SURFACE = ['DEFAULT_HEADER_ALLOWLIST', 'FORWARDING_HEADERS', 'createLogger', 'createSink']
+  const SURFACE = [
+    'DEFAULT_HEADER_ALLOWLIST',
+    'FORWARDING_HEADERS',
+    // The process-wide logger and the handle for one unit of work. A worker's job id is
+    // known at the top of a loop while the lines come from components several calls down,
+    // and those have no business taking a logger parameter.
+    'close',
+    'createLogger',
+    'createSink',
+    'get',
+    'init',
+    'job',
+    'task',
+  ].sort()
 
   test('exports only the public runtime surface', async () => {
     const cjs = require(dist('index.js'))

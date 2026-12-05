@@ -1,6 +1,6 @@
 /** Client-facing option types only. Wire types live in `@logguber/shared`. */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { Kind, LogEntry } from '@logguber/shared'
+import type { Kind, Level, LogEntry } from '@logguber/shared'
 
 export interface RedactOptions {
   /** Keys whose values are replaced with `[redacted]`, matched case-insensitively at any depth. */
@@ -88,6 +88,17 @@ export interface LoggerOptions {
    * it is noise. An `instance` in `dims` wins over either.
    */
   instance?: string | false
+  /**
+   * The lowest level that reaches the gateway. A line below it is **gone** — not printed
+   * somewhere else, not in the archive — which is why the default is to send everything:
+   * a logging client should not quietly decide what is not worth keeping.
+   *
+   * A level name, or a syslog number (0 emerg … 7 debug, higher meaning more output), so
+   * `6` is info and higher. Beats `LOGERHUB_LEVEL` in the environment.
+   *
+   * Distinct from `console.level`, which only decides what prints locally.
+   */
+  level?: Level | string | number
   /** Extends the default redacted body keys; it never replaces them. */
   redactKeys?: string[]
   /**
@@ -281,6 +292,16 @@ export interface Logger {
   fatal: LogMethod
   /** A logger over the same stream with extra dimensions. It owns nothing: closing it is a no-op. */
   child(opts?: { dims?: Record<string, string> }): Logger
+  /**
+   * A child bound to one unit of work: `task_id` filled in, so every line it writes
+   * groups into one row on the console's Tasks page.
+   *
+   * Not a new type. Declaring how the job ended stays its own `meta.task`, because only
+   * the job knows it.
+   */
+  task(taskId: unknown, dims?: Record<string, string>): Logger
+  /** The same function under the word a worker loop tends to use. */
+  job(taskId: unknown, dims?: Record<string, string>): Logger
   /** Cuts a batch and waits, briefly, for the gateway to acknowledge everything outstanding. */
   flush(): Promise<void>
   /** One `kind: 'request'` entry per HTTP request. Mount with `app.use(log.expressMiddleware())`. */

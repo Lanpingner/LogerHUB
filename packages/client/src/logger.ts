@@ -18,6 +18,7 @@ import { ulid } from './ulid'
 import { createExpressMiddleware } from './middleware'
 import { createConsoleView, formatArg, type ConsoleView } from './console'
 import { createWsClientInstrumentation, createWsInstrumentation } from './ws'
+import { allows, consoleLevelFromEnv, parseLevel, sendLevelFromEnv } from './levels'
 import { startPhase, timePhase } from './phases'
 import { recordMcpCall, wrapMcpClient, wrapMcpTool } from './mcp'
 import type { Logger, LoggerOptions, LogOptions, WebSocketServerLike, WsOptions } from './types'
@@ -268,6 +269,12 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
   // First, so an explicit `dims.instance` overrides the resolved one: the
   // caller naming its own instance is more informative than a hostname.
   const instance = resolveInstance(opts.instance)
+  /* What reaches the gateway. Unlike the console threshold, a line below this is *gone* —
+   * not printed somewhere else, not in the archive. Hence the default of undefined,
+   * meaning send everything: a logging client should not quietly decide what is not worth
+   * keeping. `opts.level` beats the environment. */
+  const sendThreshold = opts.level !== undefined ? parseLevel(opts.level) : sendLevelFromEnv()
+
   const baseDims = mergeDims(
     [instance === undefined ? undefined : { instance }, opts.dims],
     (e) => report('dims', e),
@@ -550,6 +557,15 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
     } catch (e) {
       report('console', e)
     }
+    // The console first, then the send threshold. That order is what makes
+    // `level: 'info'` with `DEBUG=7` useful — noisy debug on the terminal while the
+    // archive stays clean. Filtering before the print would have the two settings fight
+    // instead of compose.
+    //
+    // Not counted as a drop: `droppedSinceLast` means "the queue overflowed and lines
+    // were lost", which an operator should act on, and folding a configured filter into
+    // it would make that number meaningless.
+    if (!allows(sendThreshold, entry.level)) return
     batcher.push(entry)
   }
 
@@ -629,6 +645,10 @@ function wrap(
     error: plain('error'),
     fatal: plain('fatal'),
     child: (o) => wrap(core, core.mergeChildDims(dims, o?.dims), false, headerAllowlist),
+    task: (taskId, extra) =>
+      wrap(core, core.mergeChildDims(dims, { task_id: String(taskId), ...extra }), false, headerAllowlist),
+    job: (taskId, extra) =>
+      wrap(core, core.mergeChildDims(dims, { task_id: String(taskId), ...extra }), false, headerAllowlist),
     expressMiddleware: (o) => createExpressMiddleware(self, { ...o, headerAllowlist }, core.console),
     mcpCall: (c) => recordMcpCall(self, c),
     wrapMcpTool: (tool, handler, o) => wrapMcpTool(self, tool, handler, o),
@@ -686,3 +706,108 @@ function compose(msg: unknown, rest: unknown[]): { text: string; options?: LogOp
 export function createLogger(opts: LoggerOptions): Logger {
   return wrap(createCore(opts), {}, true, opts.headerAllowlist)
 }
+
+/* ---------------------------------------------------------------------------
+ * The process-wide logger.
+ *
+ * A worker's job id is known at the top of a loop while the lines come from components
+ * several calls down, and `uploadAvailability(propertyId)` has no business taking a
+ * logger parameter. Those functions call `get()` instead.
+ * ------------------------------------------------------------------------ */
+
+let globalLogger: Logger | undefined
+
+/** What `get()` returns before `init()`. Accepts every call, counts them, and says so
+ *  once on stderr. Throwing would take a worker down at its first log line for a mistake
+ *  made at startup, and discarding in silence is the failure this client exists to
+ *  prevent. */
+function unconfigured(): Logger {
+  let said = false
+  const note = (): void => {
+    if (said) return
+    said = true
+    try {
+      process.stderr.write(
+        '[logerhub] a log call was made before init(); entries are being discarded. ' +
+          'Call init({ url, apiKey, service, env }) at startup.\n',
+      )
+    } catch {
+      // A stderr that will not take the line changes nothing about the advice.
+    }
+  }
+  const noop = (): void => note()
+  const self: Logger = {
+    log: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    fatal: noop,
+    child: () => self,
+    task: () => self,
+    job: () => self,
+    flush: async () => {},
+    close: async () => {},
+    expressMiddleware: () => (_req, _res, next) => next(),
+    mcpCall: noop,
+    wrapMcpTool: ((_tool: string, handler: unknown) => handler) as Logger['wrapMcpTool'],
+    wrapMcpClient: ((handler: unknown) => handler) as Logger['wrapMcpClient'],
+    instrumentWs: () => () => {},
+    instrumentWsClient: () => () => {},
+    time: <T,>(_name: string, fn: () => T) => fn(),
+    phase: () => () => {},
+    printLine: noop,
+  }
+  return self
+}
+
+const UNCONFIGURED = unconfigured()
+
+/**
+ * Create the process-wide logger, once, and return it.
+ *
+ * Called twice without `replace`, the first logger is kept and the second call reported.
+ * Two modules both initialising is a mistake, and the harmful resolution is the other one:
+ * closing a live logger out from under whatever already holds it drops the lines in its
+ * queue.
+ */
+export function init(opts: LoggerOptions & { replace?: boolean }): Logger {
+  const { replace, ...rest } = opts
+  if (globalLogger !== undefined && !replace) {
+    try {
+      ;(rest.onError ?? (() => {}))(new Error('logerhub init() was called twice; the first logger is still in use'))
+    } catch {
+      // A reporting callback that throws does not get to break initialisation.
+    }
+    return globalLogger
+  }
+  const previous = globalLogger
+  globalLogger = createLogger(rest)
+  if (previous !== undefined) void previous.close()
+  return globalLogger
+}
+
+/** The process-wide logger, or a loud no-op if `init()` has not been called. */
+export function get(): Logger {
+  return globalLogger ?? UNCONFIGURED
+}
+
+/** Close the process-wide logger and forget it. Safe when there is none. */
+export async function close(): Promise<void> {
+  const logger = globalLogger
+  globalLogger = undefined
+  if (logger !== undefined) await logger.close()
+}
+
+/**
+ * A handle for one unit of work, on the process-wide logger.
+ *
+ * Not a new type — the child logger that already existed, with the dimension filled in.
+ * Declaring the outcome stays the job's own `meta.task`, because only the job knows it.
+ */
+export function task(taskId: unknown, dims?: Record<string, string>): Logger {
+  return get().task(taskId, dims)
+}
+
+/** `job` reads better in a worker loop, `task` matches the field and the console's page. */
+export const job = task

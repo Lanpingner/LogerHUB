@@ -1,4 +1,4 @@
-export { createLogger } from './logger'
+export { close, createLogger, get, init, job, task } from './logger'
 export { createSink } from './sink'
 // The two allowlist building blocks, and nothing else from redact.ts. `headerAllowlist`
 // *replaces* the default, so a caller who wants to add one header has to restate all seven —

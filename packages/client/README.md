@@ -297,6 +297,88 @@ path:/feed duration:>3600000  sockets on /feed open longer than an hour
 
 The console's **WebSockets** page reassembles connections from these entries — one row per socket, with its close code named, plus a breakdown of close codes and per-path totals. The connection count in its header is exact (counted at ingest, so a socket still open is counted); the table is built from a sample of the newest lines and says so.
 
+## One global client, then a handle per job
+
+For a worker fleet, where the job's id is known at the top of a loop while the lines come
+from components several calls down that have no business taking a logger parameter:
+
+```js
+import * as logerhub from '@leviathan.systems/logerhub-client'
+
+logerhub.init({ url: 'wss://logs.example.com/v1/stream', apiKey: 'lgb_live_…',
+                service: 'ota-sync', env: 'prod', spool: { dir: '/var/lib/ota-sync/logerhub' } })
+
+const job = logerhub.task(workItemId)        // or logerhub.job(...) — same function
+job.info('Starting work item', { meta: { param } })
+```
+
+```js
+// a component with no logger parameter, which is the point
+export function uploadAvailability(propertyId) {
+  logerhub.get().info(`Upload Availability for Property = ${propertyId}`)
+}
+```
+
+`task()` adds no type — it is `child({ dims: { task_id } })` with the dimension filled in,
+and declaring the outcome stays the job's own `meta.task`. `log.task(id)` does the same
+from an explicit logger.
+
+`init()` called twice keeps the first logger and reports the second: closing a live one out
+from under whatever already holds it would drop the lines in its queue. Pass
+`replace: true` if you mean it. A log call made *before* `init()` is discarded with one
+line on stderr — throwing would take a worker down at its first log line for a startup
+mistake, and discarding quietly is the failure this client exists to prevent.
+
+**`get()` reaches the client, not the current job.** A component calling it writes a line
+with no `task_id`, so it will not appear in that job's row. Pass the handle down, or keep
+it in an `AsyncLocalStorage` of your own.
+
+## Console verbosity, from the environment
+
+```bash
+DEBUG=6 node worker.js        # info and higher on the terminal
+DEBUG=7 node worker.js        # everything
+```
+
+The syslog scale — 0 emerg … 7 debug, higher meaning more output — because it is the only
+standard one. Names work too. **Only the terminal is filtered; the gateway still gets every
+line.**
+
+`5` excludes info, because syslog's `5` is `notice` and it ranks that above `info`. Use `6`.
+
+**`DEBUG` is not this library's variable.** Half the ecosystem sets it as a boolean, so
+only an unambiguous level is accepted from it — a name, or a number from 2 to 7. Anything
+boolean-looking (`true`, `1`, `off`, …) is treated as somebody else's and leaves the console
+alone. `LOGERHUB_CONSOLE_LEVEL` takes any value including the booleans, because that name
+can only be ours, and is checked first.
+
+`console: { enabled: false }` or `{ level: 'warn' }` in code beats the environment.
+
+## Choosing what reaches the gateway
+
+Separate from the console, and heavier: **a line below this threshold is gone.** Not
+printed somewhere else, not in the archive.
+
+```js
+createLogger({ /* ... */, level: 'info' })   // or level: 6
+```
+
+```bash
+LOGERHUB_LEVEL=info node worker.js
+```
+
+`DEBUG` is deliberately **not** read for this one — a variable half the ecosystem sets must
+not decide what this process keeps. The default sends everything, because a logging client
+should not quietly decide what is not worth keeping, and a line this filter drops is **not**
+counted in `droppedSinceLast`: that number means the queue overflowed, which is worth acting
+on.
+
+The two compose, which is the useful part:
+
+```bash
+LOGERHUB_LEVEL=info DEBUG=7 node worker.js   # all of it locally, info and up archived
+```
+
 ## Grouping a job's lines with `task_id`
 
 A worker that pulls jobs from a queue writes many lines per job, from several components
