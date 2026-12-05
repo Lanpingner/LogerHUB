@@ -7,7 +7,7 @@ import time
 import pytest
 
 from logerhub import LogerHubHandler, create_logger
-from logerhub.console import format_entry
+from logerhub.console import SYSLOG_SEVERITY, format_entry
 from logerhub.handler import wire_level_for
 from stub_gateway import StubGateway
 
@@ -217,3 +217,114 @@ class TestTheLocalConsole:
         captured = capsys.readouterr()
         assert captured.out == "", "stdout is a CLI's output and an MCP server's protocol"
         assert "hello" in captured.err
+
+
+class TestWhereTheLevelActuallyFilters:
+    """`root.setLevel(INFO)` does not stop a child logger's debug records.
+
+    The level is checked once, at the logger the call was made on: `isEnabledFor` asks
+    `getEffectiveLevel`, which walks up to the first logger with a level **explicitly
+    set** and stops there. A child with its own level never consults root's. Once the
+    record exists it propagates to ancestors' *handlers*, and `callHandlers` checks only
+    `handler.level` — it never re-checks an ancestor logger's level.
+
+    So `root.setLevel` governs only the loggers that inherit from it, and anything calling
+    `setLevel` on itself — a library, or an application's own wrapper — is exempt. These
+    tests pin that, and pin the two places that do work.
+    """
+
+    @pytest.fixture
+    def wired_root(self):
+        gateway = StubGateway()
+        gateway.start()
+        gateway.auto_ack(True)
+        log = create_logger(
+            url=gateway.url, api_key="k", service="s", env="prod",
+            instance=False, register_atexit=False, on_error=lambda e: None,
+        )
+        previous_handlers = logging.root.handlers[:]
+        previous_level = logging.root.level
+        logging.root.handlers[:] = []
+        # A handler on the *root* logger captures every library in the process too — the
+        # first run of these tests shipped `connection open` from `websockets`, which is
+        # the stub gateway logging about the test's own connection. Not an artefact: it is
+        # what attaching to root means, and a service with chatty dependencies will ship
+        # their records as well. Silenced here so the assertions are about this client.
+        noisy = logging.getLogger("websockets")
+        previous_propagate = noisy.propagate
+        noisy.propagate = False
+
+        class Wired:
+            def __init__(self):
+                self.gateway, self.log = gateway, log
+
+            def attach(self, **kw):
+                handler = LogerHubHandler(log, **kw)
+                logging.root.addHandler(handler)
+                return handler
+
+            def sent(self):
+                assert log.flush(timeout=5) is True
+                return [e["msg"] for e in gateway.entries()]
+
+        try:
+            yield Wired()
+        finally:
+            logging.root.handlers[:] = previous_handlers
+            logging.root.setLevel(previous_level)
+            noisy.propagate = previous_propagate
+            logging.getLogger("component.with.own.level").setLevel(logging.NOTSET)
+            log.close(timeout=2)
+            gateway.close()
+
+    def test_root_set_level_does_not_stop_a_child_that_set_its_own(self, wired_root):
+        # The reported surprise, pinned so nobody argues with it later.
+        wired_root.attach()
+        logging.root.setLevel(logging.INFO)
+        child = logging.getLogger("component.with.own.level")
+        child.setLevel(logging.DEBUG)
+        child.debug("slipped past root")
+        assert "slipped past root" in wired_root.sent()
+
+    def test_root_set_level_does_stop_a_child_that_inherits(self, wired_root):
+        wired_root.attach()
+        logging.root.setLevel(logging.INFO)
+        logging.getLogger("component.that.inherits").debug("filtered")
+        logging.getLogger("component.that.inherits").info("kept")
+        assert wired_root.sent() == ["kept"]
+
+    def test_the_handler_level_stops_it_whatever_the_loggers_say(self, wired_root):
+        # The reliable place: callHandlers checks this for every record from every logger.
+        wired_root.attach(level=logging.INFO)
+        logging.root.setLevel(logging.DEBUG)
+        child = logging.getLogger("component.with.own.level")
+        child.setLevel(logging.DEBUG)
+        child.debug("stopped at the handler")
+        child.info("let through")
+        assert wired_root.sent() == ["let through"]
+
+    def test_the_client_level_stops_it_too_and_covers_the_native_api(self, wired_root):
+        # The other reliable place, and the only one that also covers `log.debug(...)`
+        # called directly, which never goes near `logging`.
+        wired_root.log._core.send_threshold = SYSLOG_SEVERITY["info"]
+        wired_root.attach()
+        logging.root.setLevel(logging.DEBUG)
+        child = logging.getLogger("component.with.own.level")
+        child.setLevel(logging.DEBUG)
+        child.debug("stopped at the client")
+        wired_root.log.debug("native debug, never touched logging")
+        child.info("let through")
+        assert wired_root.sent() == ["let through"]
+
+    def test_a_handler_on_root_also_captures_other_libraries(self, wired_root):
+        """Worth knowing before adding this to the root logger.
+
+        Every library that logs through `logging` and propagates — and almost all of them
+        do — ships its records too. That is often what you want, and it can also multiply
+        your volume by something you did not choose. Attach to your own logger instead, or
+        set `propagate = False` on the noisy ones.
+        """
+        wired_root.attach()
+        logging.root.setLevel(logging.INFO)
+        logging.getLogger("some.third.party.library").info("not written by your code")
+        assert "not written by your code" in wired_root.sent()

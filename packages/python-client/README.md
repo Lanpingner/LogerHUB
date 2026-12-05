@@ -370,10 +370,47 @@ keeps.
 logging.getLogger().addHandler(LogerHubHandler(log, level=logging.INFO))
 ```
 
-A handler's level stops a record before it ever reaches this client, as do the logger's own
-level and any `addFilter`. What had no filter was the native path — `log.debug(...)` called
-directly, which never goes near `logging` — and neither path could be set from the
-environment. `level=` covers both uniformly.
+A handler's level stops a record before it ever reaches this client. What had no filter was
+the native path — `log.debug(...)` called directly, which never goes near `logging` — and
+neither path could be set from the environment. `level=` covers both uniformly.
+
+#### `root.setLevel(logging.INFO)` will not stop debug
+
+This one surprises everybody, so it is worth stating outright: setting a level on the root
+logger does **not** filter records that propagate up from child loggers.
+
+The level is checked once, at the logger the call was made on. `isEnabledFor` asks
+`getEffectiveLevel`, which walks up to the first logger with a level *explicitly set* and
+stops there — a child with its own level never consults root's. Once the record exists it
+propagates to ancestors' **handlers**, and `callHandlers` checks only `handler.level`; it
+never re-checks an ancestor logger's level.
+
+```python
+logging.root.setLevel(logging.INFO)
+
+logging.getLogger("inherits").debug("dropped")          # inherits INFO, filtered
+child = logging.getLogger("SLMWebsiteProcessor")
+child.setLevel(logging.DEBUG)
+child.debug("sent")                                      # root's level never consulted
+```
+
+So `root.setLevel` governs only the loggers that inherit from it, and anything that calls
+`setLevel` on itself — a library, or your own wrapper — is exempt. The two places that do
+work for every record:
+
+```python
+logging.getLogger().addHandler(LogerHubHandler(log, level=logging.INFO))  # the handler
+logerhub.init(..., level="info")                                          # the client
+```
+
+The client one also covers `log.debug(...)` called directly, which no `logging`
+configuration can reach.
+
+#### A handler on the root logger captures your dependencies too
+
+Every library that logs through `logging` and propagates — nearly all of them — ships its
+records as well. Often useful, and occasionally a large multiple of the volume you
+expected. Attach to your own logger instead, or set `propagate = False` on the noisy ones.
 
 The default sends everything, because a logging client should not quietly decide what is
 not worth keeping. A line this filter drops is **not** counted in `droppedSinceLast`: that
