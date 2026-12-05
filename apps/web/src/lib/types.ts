@@ -19,6 +19,10 @@ export interface LogRow {
   apiKey?: string
   requestId?: string
   traceId?: string
+  /** One unit of work that produced several lines: an import run, a nightly job, a
+   *  queue message. Treated exactly as `traceId` is — shown, and clickable to select
+   *  every line that shares it. A trace spans services; a task is one job's lines. */
+  taskId?: string
   instance?: string
   /** The address the gateway saw the batch arrive from. Observed server-side,
    *  never sent by the client, so it is the one field a sender cannot shape. */

@@ -294,7 +294,7 @@ for (const [company, user, n] of [['acme', 'u_1', 6], ['globex', 'u_7', 3]]) {
   for (let i = 0; i < n; i++) {
     log.log('info', 'GET /v1/users 200', {
       kind: 'request',
-      dims: { company_id: company, user_id: user, api_key_id: 'k_live' },
+      dims: { company_id: company, user_id: user, api_key_id: 'k_live', trace_id: 'tr-' + company, task_id: 'nightly-import' },
       // `path` as well as `route`: the real middleware always sends both, and without it
       // this harness could not notice a path term matching nothing.
       meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 200, duration_ms: 20 + i } },
@@ -514,6 +514,23 @@ await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('path:/v1/us
   if (rows.length === 0) return ['path:/v1/users selected nothing — is path promoted for http?']
   return rows.every((r) => r.path === '/v1/users') ? [] : ['path: returned a row with another path']
 })
+
+// The correlation terms, which until ALWAYS_PROMOTED_DIMS existed compiled to metadata
+// filters on fields the gateway never promoted — so they matched nothing on stored data
+// while looking like perfectly good queries. The fake Loki honours label filters now, so
+// an empty result here is a real failure rather than a harness artefact.
+for (const [term, expected] of [['task:nightly-import', 9], ['trace:tr-acme', 6]]) {
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent(term), (b) => {
+    const rows = b.rows ?? []
+    if (rows.length === 0) return [term + ' selected nothing — is the dimension promoted?']
+    const missing = []
+    if (rows.length !== expected) missing.push(term + ' matched ' + rows.length + ', wanted ' + expected)
+    if (term.startsWith('task') && !rows.every((r) => r.taskId === 'nightly-import')) {
+      missing.push('a row came back without the task id mapped onto it')
+    }
+    return missing
+  })
+}
 
 // Exact per-environment counts, straight from Loki rather than a sample.
 await api('/api/environments?range=24h', (b) => {

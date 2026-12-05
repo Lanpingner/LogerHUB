@@ -1,0 +1,780 @@
+/* The site wears the console's clothes. Colours arrive as custom properties
+   generated from apps/web/src/lib/tokens.ts (see src/lib/tokens.ts), so there
+   is no second hex list to keep in step. Everything here is structure. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  /* The console pins its viewport; a page is read by scrolling, so this one
+     does not. Only the status bar is fixed. */
+  background: var(--c-bg);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  /* Room for the fixed status bar, so the last line is never under it. */
+  padding-bottom: 24px;
+  background: var(--c-bg);
+  color: var(--c-text);
+  font-family: var(--font-sans), system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Graphite focus would vanish against graphite borders; green is the console's
+   active colour and the one place it belongs here too. */
+:focus-visible {
+  outline: 1px solid var(--c-accent);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: var(--c-selected);
+  color: var(--c-text);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-border) transparent;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--c-border);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+a {
+  color: var(--c-text);
+  text-decoration-color: var(--c-border);
+  text-underline-offset: 3px;
+}
+a:hover {
+  text-decoration-color: var(--c-accent);
+}
+
+code {
+  overflow-wrap: break-word;
+}
+
+code,
+.mono {
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- scaffolding ------------------------------------------------------- */
+
+.wrap {
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 28px;
+}
+
+/* Prose is held near 70 characters. Panels break out; sentences do not. */
+.prose {
+  max-width: 64ch;
+}
+
+.rule {
+  height: 1px;
+  background: var(--c-border);
+  border: 0;
+  margin: 0;
+}
+
+.section {
+  /* padding-block, never the shorthand: these classes share an element with
+     .wrap, and a shorthand here would reset .wrap's horizontal padding to
+     zero and push the page against the viewport edge. */
+  padding-block: 76px 0;
+}
+
+.section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 14px;
+  margin: 0 0 26px;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+h1 {
+  font-size: clamp(30px, 4.6vw, 42px);
+  line-height: 1.12;
+}
+
+h2 {
+  font-size: 21px;
+  line-height: 1.25;
+}
+
+h3 {
+  font-size: 14px;
+}
+
+p {
+  margin: 0 0 16px;
+}
+
+.lede {
+  font-size: 17px;
+  color: var(--c-text);
+}
+
+.dim {
+  color: var(--c-text2);
+}
+
+.muted {
+  color: var(--c-muted);
+}
+
+/* A count beside a heading, in the console's data face: it says how many of
+   the thing follow, which is information, not ornament. */
+.tally {
+  font-family: var(--font-mono), monospace;
+  font-size: 12px;
+  color: var(--c-muted);
+}
+
+/* ---- top bar ----------------------------------------------------------- */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  background: var(--c-sidebar);
+  border-bottom: 1px solid var(--c-border);
+  /* The bar is translucent only where it is supported; the solid colour above
+     is the fallback and is legible on its own. */
+  backdrop-filter: blur(6px);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-text);
+  text-decoration: none;
+  letter-spacing: -0.01em;
+}
+
+.brand-mark {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--c-accent);
+}
+
+.topbar-links {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.topbar-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--c-text2);
+  text-decoration: none;
+}
+.topbar-link:hover {
+  background: var(--c-raised);
+  color: var(--c-text);
+}
+
+/* ---- hero -------------------------------------------------------------- */
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 0.84fr) minmax(0, 1.16fr);
+  gap: 48px;
+  align-items: center;
+  padding-block: 68px 76px;
+}
+
+.hero-copy {
+  max-width: 48ch;
+}
+
+.hero h1 {
+  margin-bottom: 18px;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 26px;
+}
+
+/* Buttons keep the console's geometry: 4px radius, hairline border, no shadow,
+   no lift on hover. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 0 13px;
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--c-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn:hover {
+  border-color: #33414f;
+  background: var(--c-raised);
+}
+
+.btn-primary {
+  border-color: transparent;
+  background: var(--c-accent);
+  color: #07140c;
+}
+.btn-primary:hover {
+  border-color: transparent;
+  background: #6ee79b;
+}
+
+/* ---- panels ------------------------------------------------------------ */
+
+/* The console's frame, to the pixel: a 26px header strip, a hairline border,
+   no shadow, so a group of them reads as one surface. */
+.panel {
+  background: var(--c-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 26px;
+  padding: 0 10px;
+  background: var(--c-raised);
+  border-bottom: 1px solid var(--c-border);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--c-text);
+}
+
+.panel-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 400;
+  font-size: 10.5px;
+  color: var(--c-muted);
+}
+
+.panel-body {
+  padding: 14px;
+}
+
+.panel-flush {
+  padding: 0;
+}
+
+/* ---- metric strip ------------------------------------------------------ */
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  background: var(--c-panel);
+  border-bottom: 1px solid var(--c-border);
+}
+
+.metric {
+  min-width: 0;
+  padding: 10px 14px;
+  border-right: 1px solid var(--c-border);
+}
+.metric:last-child {
+  border-right: 0;
+}
+
+.metric-label {
+  font-size: 10.5px;
+  color: var(--c-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.metric-value {
+  font-family: var(--font-mono), monospace;
+  font-size: 21px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+/* ---- log stream -------------------------------------------------------- */
+
+.stream {
+  height: 268px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  background: var(--c-panel);
+}
+
+.logline {
+  display: grid;
+  grid-template-columns: 62px 44px 1fr 34px 54px 86px;
+  align-items: center;
+  gap: 10px;
+  height: 22px;
+  padding: 0 10px;
+  font-family: var(--font-mono), monospace;
+  font-size: 11.5px;
+  color: var(--c-text2);
+  white-space: nowrap;
+}
+.logline:hover {
+  background: var(--c-raised);
+}
+
+.logline-route {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--c-text);
+}
+
+.logline-right {
+  text-align: right;
+}
+
+.enter {
+  animation: line-in 220ms ease-out;
+}
+
+@keyframes line-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---- grids ------------------------------------------------------------- */
+
+.grid {
+  display: grid;
+  gap: 14px;
+  /* Every single-column grid here pins its track to minmax(0, 1fr) and its
+     children to min-width: 0. Without both, a wide code block sizes the track
+     rather than scrolling inside itself, and the page gains a horizontal
+     scrollbar on a phone. */
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.grid > * {
+  min-width: 0;
+}
+
+/* Side by side panels of unequal height: stretching the shorter one leaves a
+   half-empty box, which reads as a mistake. */
+.grid-top {
+  align-items: start;
+}
+
+.grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* ---- the path a line takes --------------------------------------------- */
+
+.flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  background: var(--c-border);
+}
+
+.flow-step {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 18px;
+  padding: 14px;
+  background: var(--c-panel);
+}
+
+.flow-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono), monospace;
+  font-size: 11.5px;
+  color: var(--c-text);
+}
+
+.flow-text {
+  font-size: 13.5px;
+  color: var(--c-text2);
+  margin: 0;
+  max-width: 62ch;
+}
+
+/* ---- code -------------------------------------------------------------- */
+
+.code {
+  margin: 0;
+  padding: 13px 14px;
+  overflow-x: auto;
+  background: var(--c-bg);
+  font-family: var(--font-mono), monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--c-text);
+  tab-size: 2;
+}
+
+.code .c {
+  color: var(--c-muted);
+}
+.code .k {
+  color: var(--c-purple);
+}
+.code .s {
+  color: var(--c-accent);
+}
+.code .f {
+  color: var(--c-info);
+}
+
+/* ---- steps ------------------------------------------------------------- */
+
+/* Numbers because installing is genuinely ordered: each step needs the one
+   before it to have happened. */
+.steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  background: var(--c-border);
+  counter-reset: step;
+}
+
+.step {
+  min-width: 0;
+  background: var(--c-panel);
+  padding: 16px;
+  counter-increment: step;
+}
+
+.step-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.step-head::before {
+  content: counter(step);
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  color: var(--c-accent);
+}
+
+/* ---- console index ----------------------------------------------------- */
+
+.views {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
+  gap: 1px;
+  background: var(--c-border);
+}
+
+.view-group {
+  min-width: 0;
+  background: var(--c-panel);
+  padding: 12px 0;
+}
+
+.view-group-name {
+  padding: 0 14px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.view {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 26px;
+  padding: 0 14px;
+  font-size: 12px;
+  color: var(--c-text2);
+}
+
+.view-soon {
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--c-border);
+  border-radius: 2px;
+  font-size: 9.5px;
+  color: var(--c-muted);
+}
+
+/* ---- notes ------------------------------------------------------------- */
+
+.note {
+  padding: 16px;
+  background: var(--c-panel);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+}
+
+.note h3 {
+  margin-bottom: 7px;
+}
+
+.note p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--c-text2);
+}
+
+/* ---- facts table ------------------------------------------------------- */
+
+.facts {
+  width: 100%;
+  /* The panel is a grid child; the table must not size it. */
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.facts th,
+.facts td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--c-border);
+  vertical-align: top;
+}
+
+.facts th {
+  background: var(--c-raised);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--c-text2);
+}
+
+.facts tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.facts td:first-child {
+  font-family: var(--font-mono), monospace;
+  font-size: 11.5px;
+  color: var(--c-text);
+  white-space: nowrap;
+}
+
+.facts td {
+  color: var(--c-text2);
+}
+
+/* ---- footer ------------------------------------------------------------ */
+
+.footer {
+  margin-top: 76px;
+  padding-block: 30px 38px;
+  border-top: 1px solid var(--c-border);
+  font-size: 12.5px;
+  color: var(--c-text2);
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+/* ---- status bar -------------------------------------------------------- */
+
+/* The console's own footer, kept because it is the product's signature and it
+   carries real facts: the repo, the licence, the published version. */
+.statusbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  background: var(--c-sidebar);
+  border-top: 1px solid var(--c-border);
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  color: var(--c-text2);
+  user-select: none;
+}
+
+.cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 9px;
+  text-decoration: none;
+  color: inherit;
+  white-space: nowrap;
+}
+
+a.cell:hover {
+  background: var(--c-raised);
+  color: var(--c-text);
+}
+
+.cell-spacer {
+  flex: 1;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-accent);
+  flex: none;
+}
+
+/* ---- responsive -------------------------------------------------------- */
+
+@media (max-width: 1000px) {
+  .hero {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+    padding-block: 48px 56px;
+  }
+  .hero-copy {
+    max-width: 58ch;
+  }
+  .grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  body {
+    font-size: 14.5px;
+  }
+  .wrap {
+    padding: 0 18px;
+  }
+  .topbar-tagline {
+    display: none;
+  }
+  .section {
+    padding-block: 56px 0;
+  }
+  .grid-2,
+  .grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .flow-step {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  /* Service and company fall away first: the request itself is the point. */
+  .logline {
+    grid-template-columns: 56px 44px 1fr 34px 54px;
+  }
+  .logline-company {
+    display: none;
+  }
+  /* The hidden cells would otherwise reserve their columns. */
+  .statusbar .cell-optional {
+    display: none;
+  }
+  .topbar-link-secondary {
+    display: none;
+  }
+}
+
+@media (max-width: 520px) {
+  .logline {
+    grid-template-columns: 44px 1fr 34px 48px;
+  }
+  .logline-clock {
+    display: none;
+  }
+  /* auto-fit leaves a lone fourth metric stranded on its own full-width row;
+     two columns divide four evenly. */
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .metric:nth-child(2n) {
+    border-right: 0;
+  }
+  .metric:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--c-border);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

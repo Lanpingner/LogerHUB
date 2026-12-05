@@ -40,6 +40,8 @@ export interface LokiPushOptions {
  *  because `tool` is here. The sections are the ones `META_SECTION` names, and a
  *  test asserts every kind has an entry — a kind promoted nowhere is a kind whose
  *  fields are findable in the live view and nowhere else. */
+export { ALWAYS_PROMOTED_DIMS }
+
 export const METADATA_FROM_META = {
   // `path` was missing here until the ws work added the coverage test below, which means
   // `path:/orders` compiled to a metadata filter on a field no request line carried and
@@ -55,13 +57,29 @@ export const METADATA_FROM_META = {
   ws: ['event', 'role', 'connection_id', 'path', 'direction', 'code', 'duration_ms'],
 } as const
 
+/**
+ * Dimensions promoted for every entry, whatever the operator configured.
+ *
+ * `metadataKeys` comes from the settings' dimension *levels* — the billing hierarchy, so
+ * `company_id` and `user_id` by default. These five are not that: they identify a line
+ * rather than attribute it, and the query language offers a term for each.
+ *
+ * Which is why they are here now. Promotion is what makes a term filter server-side, and
+ * a meta term compiles to a LogQL label filter that the explorer sends with no parser
+ * stage — so an unpromoted field does not filter slowly, it matches *nothing*. Until this
+ * list existed, `trace:`, `task:`, `instance:` and `key:` all silently returned empty on
+ * stored data while looking like perfectly good queries. The Instances page works only
+ * because it writes its own `| json instance="dims.instance"` by hand.
+ */
+const ALWAYS_PROMOTED_DIMS = ['trace_id', 'task_id', 'request_id', 'instance', 'api_key_id'] as const
+
 function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string): Record<string, string> {
   const out: Record<string, string> = {}
   // First, so it survives the metadata ceilings below: a sender can push the
   // count over the limit with its own dims, and the gateway's own observation is
   // the one entry that must not be the casualty.
   if (sourceIp) out.source_ip = sourceIp
-  for (const k of extra) {
+  for (const k of [...extra, ...ALWAYS_PROMOTED_DIMS]) {
     const v = e.dims?.[k]
     if (typeof v === 'string' && v) out[k] = v
   }

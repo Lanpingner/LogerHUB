@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { FIELDS, KINDS, META_SECTION, type LogEntry } from '@logguber/shared'
 import { validate } from '../src/validate.ts'
 import { rollupRows } from '../src/rollup.ts'
-import { METADATA_FROM_META, pushToLoki } from '../src/loki.ts'
+import { ALWAYS_PROMOTED_DIMS, METADATA_FROM_META, pushToLoki } from '../src/loki.ts'
 import { openStore } from '../src/store.ts'
 
 /** The gateway's half of `kind: 'ws'`: what it stores, what it promotes so `event:`,
@@ -93,8 +93,16 @@ describe('the promotion table', () => {
      *  - the dims fields are promoted from `dims` through the configured metadataKeys,
      *    not from a meta section. */
     const ALWAYS = ['kind']
-    const FROM_DIMS = ['company_id', 'user_id', 'api_key_id', 'trace_id', 'instance']
-    const promoted = new Set(Object.values(METADATA_FROM_META).flatMap((keys) => [...keys]))
+    // Only the billing hierarchy, which is what `metadataKeys` is. The first version of
+    // this test listed api_key_id, trace_id and instance here too, on the belief that
+    // they came through the same path — they did not, and the exemption is what let
+    // `trace:`, `instance:` and `key:` keep returning nothing on stored data. The fix was
+    // ALWAYS_PROMOTED_DIMS; this list shrinking back to two is the test that holds it.
+    const FROM_DIMS = ['company_id', 'user_id']
+    const promoted = new Set([
+      ...Object.values(METADATA_FROM_META).flatMap((keys) => [...keys]),
+      ...ALWAYS_PROMOTED_DIMS,
+    ])
 
     const unreachable = Object.entries(FIELDS)
       .filter(([, spec]) => spec.kind === 'meta')
@@ -241,5 +249,49 @@ describe('an existing database', () => {
     } finally {
       store.close()
     }
+  })
+})
+
+describe('correlation dimensions', () => {
+  it('promotes trace, task, request, instance and key whatever the operator configured', async () => {
+    // metadataKeys is the billing hierarchy and is deliberately configurable. These five
+    // identify a line rather than attribute it, and each has a query term — so leaving
+    // them to configuration meant `trace:` and `task:` matched nothing by default.
+    const seen = captureFetch()
+    const entry: LogEntry = {
+      ts: new Date().toISOString(),
+      level: 'info',
+      msg: 'import finished',
+      dims: {
+        trace_id: 't-1',
+        task_id: 'import-42',
+        request_id: 'r-9',
+        instance: 'replica-7',
+        api_key_id: 'k_live',
+        company_id: 'acme',
+      },
+    }
+    // An empty metadataKeys: the point is that these arrive without being configured.
+    await pushToLoki([entry], 'importer', 'prod', { url: 'http://loki', metadataKeys: [] })
+    expect(seen()[0].values[0][2]).toMatchObject({
+      trace_id: 't-1',
+      task_id: 'import-42',
+      request_id: 'r-9',
+      instance: 'replica-7',
+      api_key_id: 'k_live',
+    })
+  })
+
+  it('still promotes the configured billing dimensions', () => {
+    expect([...ALWAYS_PROMOTED_DIMS]).not.toContain('company_id')
+  })
+
+  it('promotes nothing for an entry that carries no dims', async () => {
+    const seen = captureFetch()
+    await pushToLoki([{ ts: new Date().toISOString(), level: 'info', msg: 'plain' }], 's', 'e', {
+      url: 'http://loki',
+      metadataKeys: [],
+    })
+    expect(seen()[0].values[0][2].task_id).toBeUndefined()
   })
 })

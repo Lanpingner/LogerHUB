@@ -17,7 +17,7 @@ Express app ──┘      └─ SQLite spool (while unreachable)      │     
                                       Next.js console ────────┴───────────────────┘
 ```
 
-Four parts:
+The parts:
 
 | Path | What it is |
 |---|---|
@@ -25,6 +25,7 @@ Four parts:
 | `apps/ingest` | The gateway. The only thing that writes to Loki, and where all auth lives. |
 | `apps/web` | The console: search, live tail, usage, admin. |
 | `packages/shared` | The wire protocol both sides agree on. |
+| `apps/site` | The public landing page, published to GitHub Pages. |
 
 ## Deploy it
 
