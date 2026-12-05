@@ -56,8 +56,6 @@ startup mistake, and discarding quietly is the failure this client exists to avo
 
 ### Or an explicit logger
 
-
-
 ```python
 from logerhub import create_logger
 
@@ -252,6 +250,60 @@ still be due; folding the two together would lose the only part anyone asks abou
 queue stops draining. A next-run time already in the past shows amber: it may mean the
 scheduler is behind, or simply that the next run came back under a different `task_id`,
 which the console cannot tell apart.
+
+## Console verbosity, from the environment
+
+Start the app with a level and you get a filtered local echo, with no code change:
+
+```bash
+DEBUG=6 python worker.py        # info and higher on the terminal
+DEBUG=4 python worker.py        # warnings and worse
+DEBUG=7 python worker.py        # everything, debug included
+DEBUG=off python worker.py      # nothing locally
+```
+
+It is the **syslog** scale — `0` emerg … `7` debug, a higher number meaning more output —
+because it is the only standard one, and names work too:
+
+| `DEBUG` | Shows | |
+|---|---|---|
+| `7` | debug, info, warn, error, fatal | everything |
+| `6` | info, warn, error, fatal | the usual choice |
+| `4` | warn, error, fatal | |
+| `3` | error, fatal | |
+| `2` and below | fatal | |
+| `off`, `false`, `no` | nothing | |
+| `true`, `yes`, `on` | everything | because `DEBUG=true` is as common as `DEBUG=6` |
+| `info`, `warn`, `error`, `fatal`, `debug` | from that level up | `warning` and `critical` also work |
+
+**`5` excludes info.** syslog's 5 is `notice`, which it ranks above `info` — faithful to
+the standard and the one value on the scale that surprises people. Use `6`.
+
+**Only the terminal is filtered. The gateway still gets every line.** That is the point of
+having one: the terminal is for whoever is watching it now, and the archive is for the
+question nobody has asked yet. There is no setting here that drops lines from LogerHUB.
+
+Two variables, checked in this order:
+
+```bash
+LOGERHUB_CONSOLE_LEVEL=info     # wins
+DEBUG=6                         # read when the above is absent
+```
+
+**If your app already uses `DEBUG` as a boolean, use `LOGERHUB_CONSOLE_LEVEL`.** Django and
+friends treat `DEBUG=1` as "debug on"; on the syslog scale 1 is `alert`, so it gives you a
+near-silent console — the opposite of what was meant. `DEBUG=true` is handled as the
+boolean it looks like, but `DEBUG=1` is a valid number and is read as one.
+
+In code, either explicitly:
+
+```python
+logerhub.init(..., console=True, console_level="info")   # beats the environment
+logerhub.init(..., console=False)                         # never echoes, whatever DEBUG says
+```
+
+Left unset, `console` follows the environment; `console=True` without a level still prints
+everything, as it did before this existed.
 
 ## Levels
 
