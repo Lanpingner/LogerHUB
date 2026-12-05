@@ -420,6 +420,11 @@ With `spool="/var/lib/app/logerhub"`:
 - **Bounds:** 256 MB and 7 days, oldest pruned first. One batch bigger than the budget is kept, because it is still the only thing you have.
 - **`spool_mode="on-failure"`** (default) touches the disk only while the gateway is unreachable. **`"always"`** writes every batch first, costing an I/O per batch and buying durability across a `SIGKILL`.
 - A corrupt spool file is moved aside and replaced, reported, not fatal.
+- **The directory is `0700` and the database `0600`**, set explicitly rather than left to
+  the umask. The spool holds log bodies — messages, and the dimensions naming the customer
+  and the user. Redaction removed credentials on the way in and nothing else, so this is
+  still data you chose to send to a private gateway, and the default umask would have put
+  it in `/var/lib` readable by every local account.
 
 **Never point a Python and a Node client at the same spool directory.** The format is identical, which is why they would both claim the same rows and send them twice.
 

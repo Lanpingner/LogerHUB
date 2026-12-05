@@ -241,6 +241,27 @@ class Spool:
                 pass
 
 
+def _restrict(directory: str, path: str, report: Callable[[Exception], None]) -> None:
+    """Make the spool readable only by the user that owns it.
+
+    This file holds log bodies — messages, and the dimensions that say which customer and
+    which user a line was about. They were redacted on the way in, which removes
+    credentials and not the rest; a library that promises its data is handled carefully and
+    then writes it 0644 into /var/lib has handed every local account a copy.
+
+    Set explicitly rather than left to the umask, because the umask is the deployment's and
+    is usually 022. Applied after the connection is opened so the file exists; SQLite gives
+    its WAL and shared-memory files the same mode as the database, so they follow.
+
+    Best effort: a filesystem that does not do Unix modes is not a reason to refuse to log.
+    """
+    for target, mode in ((directory, 0o700), (path, 0o600)):
+        try:
+            os.chmod(target, mode)
+        except Exception as e:  # pragma: no cover - platform dependent
+            report(e)
+
+
 def open_spool(
     directory: str,
     *,
@@ -267,6 +288,7 @@ def open_spool(
         try:
             os.makedirs(directory, exist_ok=True)
             db = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
+            _restrict(directory, path, report)
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("PRAGMA synchronous = NORMAL")
             db.execute(SCHEMA)
