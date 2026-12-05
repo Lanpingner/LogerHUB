@@ -188,3 +188,65 @@ class TestTheWorkerShape:
             assert len(lines) == 3
             finish = [e for e in lines if "task" in e.get("meta", {})][0]
             assert finish["meta"]["task"]["ok"] is ok
+
+
+class TestTheDocumentedContextvarPattern:
+    """The README tells people to bridge the task id with a contextvar of their own.
+
+    A documented pattern that quietly stops working is worse than no documentation, so the
+    sketch in the README is exercised here rather than asserted in prose. If `get()` or
+    `task()` ever change shape, this fails.
+    """
+
+    def test_a_component_below_the_loop_logs_into_the_job(self, gateway):
+        import contextvars
+
+        configure(gateway)
+        current_job = contextvars.ContextVar("current_job", default=None)
+
+        def log_here():
+            return current_job.get() or logerhub.get()
+
+        def upload_availability(property_id: int) -> None:
+            # No logger parameter, and no idea a job exists.
+            log_here().info(f"Upload Availability for Property = {property_id}")
+
+        token = current_job.set(logerhub.task(10462855))
+        try:
+            upload_availability(1016)
+        finally:
+            current_job.reset(token)
+
+        # And outside the job, the same helper falls back to the global.
+        log_here().info("Loop target 3 2")
+
+        rows = entries(gateway, 2)
+        by_msg = {e["msg"]: e for e in rows}
+        assert by_msg["Upload Availability for Property = 1016"]["dims"]["task_id"] == "10462855"
+        assert "task_id" not in by_msg["Loop target 3 2"].get("dims", {})
+
+    def test_the_context_is_per_thread(self, gateway):
+        # The property that makes a contextvar the right tool rather than a module global:
+        # two workers running jobs at once must not stamp each other's id.
+        import contextvars
+        import threading
+
+        configure(gateway)
+        current_job = contextvars.ContextVar("current_job", default=None)
+
+        def worker(work_item: str) -> None:
+            # Set inside the worker function, which is the documented catch: context does
+            # not cross into a pool's threads on its own.
+            current_job.set(logerhub.task(work_item))
+            (current_job.get() or logerhub.get()).info(f"line from {work_item}")
+
+        threads = [threading.Thread(target=worker, args=(f"w-{i}",)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert logerhub.get().flush(timeout=5) is True
+
+        for entry in gateway.entries():
+            work_item = entry["msg"].removeprefix("line from ")
+            assert entry["dims"]["task_id"] == work_item, "a thread stamped another thread's job"

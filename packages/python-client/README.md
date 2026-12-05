@@ -93,7 +93,7 @@ The record's logger name arrives as `meta.logger`, `exc_info` as `meta.error` wi
 Set `task_id` and the console groups them: every line of one import run, one nightly job, one queue message.
 
 ```python
-job = log.child(dims={"task_id": "nightly-import"})
+job = logerhub.task("nightly-import")       # or log.task(…) on an explicit logger
 job.info("started", meta={"source": "s3://bucket/feed.csv"})
 job.warning("3 rows skipped")
 job.info("finished", meta={"rows": 10_412})
@@ -109,29 +109,67 @@ Every one of those lines becomes a row on the console's **Tasks** page: when the
 
 `trace_id` works identically and is the one to use when the work crosses services: a trace spans services, a task is one unit of work's own lines.
 
-### Making a task row worth reading
+### Getting the id onto a component's lines
 
-The task id is usually known at the top of a worker loop, while the lines come from components further down that have no idea a job exists. Two ways to bridge that:
+**The global reaches the client, not the current job.** This is the one trap worth knowing:
 
 ```python
-# Pass the child logger down. Explicit, and it touches every component signature.
-job = log.child(dims={"task_id": str(work_item_id)})
+def upload_availability(property_id):
+    logerhub.get().info(f"Upload Availability for Property = {property_id}")
+    #            ^ reaches the gateway, carries NO task_id, groups with nothing
+```
+
+The job's id lives on the handle, not on the client, so a component calling `get()` writes
+a line that belongs to no task. It is not lost — it is in the explorer, in the live tail,
+counted in usage — but it will not appear in its job's row, and the Tasks page will show a
+job of three lines where the work actually produced seven.
+
+The id is known at the top of the worker loop while those lines come from functions several
+calls down. Three ways to bridge it, in the order they cost you:
+
+```python
+# 1. Pass the handle. Explicit, nothing hidden, and it touches every signature.
+job = logerhub.task(work_item_id)
 upload_availability(communicator, job)
 ```
 
 ```python
-# Or, through `logging`, per call — no plumbing, one keyword.
+# 2. Through `logging`, per call: one keyword, no signature changes, but every call site
+#    that matters has to remember it.
 logging.getLogger("SLMWebsiteProcessor").info("Starting work item", extra={"task_id": wid})
 ```
+
+```python
+# 3. Hold it in a contextvar of your own, which is what the library does not do for you
+#    yet. Set once per job; read wherever you log.
+import contextvars
+current_job = contextvars.ContextVar("current_job", default=None)
+
+def log_here():
+    return current_job.get() or logerhub.get()
+
+# in the worker loop
+token = current_job.set(logerhub.task(work_item_id))
+try:
+    ...                      # every component below calls log_here()
+finally:
+    current_job.reset(token)
+```
+
+A `contextvars.ContextVar` is the right tool for this in Python: it is per-thread *and*
+per-async-task, so a threaded worker pool and an asyncio loop both behave. One catch — with
+a thread or process pool, set it **inside** the worker function; context does not cross into
+pool threads on its own.
 
 Two more things that turn a row from "10 lines" into something you can act on:
 
 - **Use the component as the logger name.** `logging.getLogger("SLMWebsiteProcessor")`
   arrives as `meta.logger` and fills the Tasks page's Components column; baked into the
   message string it is only free-text searchable.
-- **Put the outcome in `meta`.** `meta={"result": 0}` on the finish line makes "which jobs
-  failed" a query instead of a read. A `print()` is not captured at all — only `logging`
-  records and `log.*` calls are.
+- **Put the outcome in `meta`.** `meta={"task": {"ok": …}}` on the finish line makes "which
+  jobs failed" a query instead of a read — see below. A `print()` is not captured at all;
+  only `logging` records and `log.*` calls are, so a worker that reports progress with
+  `print()` reports it to nobody.
 
 ### Saying whether a task failed
 
