@@ -219,3 +219,87 @@ describe('the task handle', () => {
     }
   })
 })
+
+describe('WebSocket frames and the send threshold', () => {
+  /** Reported: `WS message /ws/.websocket` arriving at the gateway with the level set to
+   *  info. Frame entries are logged at `debug` — open, close and error are `info` — and
+   *  before `level` existed nothing in this client filtered what it sent, so any version
+   *  without it ships them whatever else is configured.
+   *
+   *  The instrumentation goes through `logger.log`, which is the native path: no
+   *  `logging`-style handler, no console setting and no `DEBUG` can reach it. `level` is
+   *  the only thing that can, which is what these pin. */
+  async function withSockets(extra: Record<string, unknown>) {
+    const { createServer } = await import('node:http')
+    const { WebSocketServer } = await import('ws')
+    const WebSocket = (await import('ws')).default
+
+    const gateway = await createStubGateway()
+    const log = createLogger({ ...base, url: gateway.url, ...extra })
+    await waitFor(() => gateway.conns.length > 0)
+
+    const http = createServer()
+    const wss = new WebSocketServer({ server: http })
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+    const port = (http.address() as { port: number }).port
+    log.instrumentWs(wss, { messages: 'meta' })
+
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/.websocket`)
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', () => resolve())
+      socket.once('error', reject)
+    })
+    socket.send('a frame')
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()))
+    socket.close()
+    await closed
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    await log.flush()
+
+    const entries = gateway.batches.flatMap((b) => b.entries)
+    await log.close()
+    wss.close()
+    await new Promise<void>((resolve) => http.close(() => resolve()))
+    await gateway.close()
+    return entries
+  }
+
+  test('without a level, frame entries are sent — which is the reported behaviour', async () => {
+    const entries = await withSockets({})
+    expect(entries.some((e) => e.level === 'debug' && e.msg.startsWith('WS message'))).toBe(true)
+  })
+
+  test('level info stops the frames and keeps open and close', async () => {
+    const entries = await withSockets({ level: 'info' })
+    expect(entries.filter((e) => e.level === 'debug')).toEqual([])
+    expect(entries.map((e) => e.msg).sort()).toEqual(['WS close /ws/.websocket', 'WS open /ws/.websocket'])
+  })
+
+  test('messages: none does not record frames in the first place', async () => {
+    // The other way to stop them, and the cheaper one: nothing is built or redacted.
+    const { createServer } = await import('node:http')
+    const { WebSocketServer } = await import('ws')
+    const gateway = await createStubGateway()
+    const log = createLogger({ ...base, url: gateway.url })
+    await waitFor(() => gateway.conns.length > 0)
+    const http = createServer()
+    const wss = new WebSocketServer({ server: http })
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+    log.instrumentWs(wss, { messages: 'none' })
+    const WebSocket = (await import('ws')).default
+    const socket = new WebSocket(`ws://127.0.0.1:${(http.address() as { port: number }).port}/ws/.websocket`)
+    await new Promise<void>((resolve) => socket.once('open', () => resolve()))
+    socket.send('a frame')
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    socket.close()
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    await log.flush()
+    const entries = gateway.batches.flatMap((b) => b.entries)
+    await log.close()
+    wss.close()
+    await new Promise<void>((resolve) => http.close(() => resolve()))
+    await gateway.close()
+    expect(entries.some((e) => e.msg.startsWith('WS message'))).toBe(false)
+  })
+})
