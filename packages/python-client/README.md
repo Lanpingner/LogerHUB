@@ -268,3 +268,32 @@ uv venv .venv && VIRTUAL_ENV=.venv uv pip install -e '.[dev]'
 ```
 
 `tests/test_ts_agreement.py` reads the TypeScript source and fails when the wire constants or the redaction lists drift from it. The suite runs on 3.10 and 3.14; `verify.mjs` at the repo root runs this client against a real gateway.
+
+## Releasing
+
+```bash
+cd packages/python-client
+uv pip install -e '.[publish]'
+
+rm -rf dist && uv build            # or: python -m build
+twine check dist/*                 # catches a README PyPI will not render
+twine upload --repository testpypi dist/*    # rehearse
+twine upload dist/*                # the real thing
+```
+
+The username is the literal `__token__` and the password is a PyPI API token, or put them in `~/.pypirc`:
+
+```ini
+[pypi]
+  username = __token__
+  password = pypi-...
+```
+
+Two things that make this a one-way door:
+
+- **A version can never be re-uploaded.** Not replaced, not deleted. A mistake in 0.1.0 means publishing 0.1.1; `twine upload` on an existing version fails, and `--skip-existing` only hides it. So `twine check` and a TestPyPI rehearsal first.
+- **The name is claimed on first publish** and a project cannot be renamed.
+
+On TestPyPI, install with `--extra-index-url https://pypi.org/simple/` as well — `websocket-client` is not mirrored there.
+
+In CI, prefer Trusted Publishing over a stored token: `pypa/gh-action-pypi-publish` runs twine for you against a short-lived OIDC credential, so there is nothing in the repository to leak.

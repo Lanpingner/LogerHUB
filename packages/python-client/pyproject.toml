@@ -41,6 +41,9 @@ Issues = "https://github.com/Lanpingner/LogerHUB/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "websockets>=12"]
+# Separate from `dev` on purpose: CI installs dev to run the tests, and a publishing tool
+# has no business in that environment. `uv pip install -e '.[publish]'` when releasing.
+publish = ["build>=1.2", "twine>=5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/logerhub"]
