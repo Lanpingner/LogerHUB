@@ -370,6 +370,17 @@ log.log('info', 'Finished Task 10470001 with result 0', {
   dims: { task_id: 'ota-sync-delayed', company_id: 'acme' },
   meta: { logger: 'SystaskObject', task: { ok: true, result: 0, reschedule_s: 600 } },
 })
+// The other spelling, and the one a real worker turned out to use: the component as a
+// dimension rather than as meta.logger. It is the better place — a dim is queryable and
+// shows on the terminal line — and the Tasks page read only meta.logger, so this column
+// said "not reported" while the answer sat in the row.
+log.log('info', 'Starting work item 10666:202', {
+  dims: { task_id: 'dim-component', company_id: 'acme', component: 'RentalsUnitedProcessor' },
+})
+log.log('info', 'Finished Task 10666 with result 0', {
+  dims: { task_id: 'dim-component', company_id: 'acme', component: 'SystaskObject' },
+  meta: { task: { ok: true, result: 0 } },
+})
 log.log('info', 'Finished Task 10464854 with result 1', {
   dims: { task_id: 'ota-sync-failed', company_id: 'acme' },
   meta: { logger: 'SystaskObject', task: { ok: false, result: 1, duration_ms: 3_400 } },
@@ -493,10 +504,11 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
  *   9 requests + 1 error + 1 404 + 1 500               = 12 http
  *   three task finish lines declaring an outcome        =  3 plain log lines
  *   one task line carrying an exception                 =  1 plain log line
+ *   two lines naming their component as a dimension     =  2 plain log lines
  *   open + one frame + close on the accepted socket     =  3 ws
  *   open + close on the dialled socket                  =  2 ws
  *   the Python client's plain, two task and secret lines =  4 py (0 when skipped) */
-const HTTP_LINES = 16
+const HTTP_LINES = 18
 const WS_LINES = 5
 const PYTHON_LINES = pythonRan ? 4 : 0
 const TOTAL_LINES = HTTP_LINES + WS_LINES + PYTHON_LINES
@@ -712,6 +724,17 @@ await api('/api/tasks?range=24h&limit=5000', (b) => {
       }
     }
   }
+  // A component sent as a dimension is read the same as one sent as meta.logger.
+  const dimComponent = rows.find((r) => r.taskId === 'dim-component')
+  if (!dimComponent) {
+    missing.push('no dim-component task')
+  } else {
+    const named = [...dimComponent.components].sort()
+    if (named.join(',') !== 'RentalsUnitedProcessor,SystaskObject') {
+      missing.push('components from a dim: ' + JSON.stringify(named))
+    }
+  }
+
   // A task whose line threw: the exception is on the row, so nobody has to open the lines.
   const threw = rows.find((r) => r.taskId === 'ota-sync-threw')
   if (!threw) {

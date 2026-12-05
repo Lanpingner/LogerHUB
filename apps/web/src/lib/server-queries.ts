@@ -401,9 +401,20 @@ export async function tasks(
     if (row.level === 'warn') task.warnings += 1
     if (LEVEL_ORDER.indexOf(row.level) > LEVEL_ORDER.indexOf(task.worstLevel)) task.worstLevel = row.level
     if (row.service) task.serviceSet.add(row.service)
-    const component = (row.payload?.logger ?? (row.payload?.meta as Record<string, unknown> | undefined)?.logger) as
-      | string
-      | undefined
+    // Which part of the job wrote this line, however the service chose to say it. A
+    // `component` dimension is the most deliberate spelling and wins; `meta.logger` is
+    // what the Python handler records from the logger's name without being asked.
+    //
+    // Reading only `meta.logger` was wrong in exactly the way that matters: a worker
+    // sending `dims={"component": "RentalsUnitedProcessor"}` — which also makes it
+    // queryable and puts it on the terminal line — had this column read "not reported"
+    // while the information was right there in the row.
+    const dims = (row.payload?.dims ?? {}) as Record<string, unknown>
+    const component =
+      dims.component ??
+      dims.logger ??
+      (row.payload?.meta as Record<string, unknown> | undefined)?.logger ??
+      row.payload?.logger
     if (typeof component === 'string' && component) task.componentSet.add(component)
     task.company ??= row.company
     task.instance ??= row.instance
