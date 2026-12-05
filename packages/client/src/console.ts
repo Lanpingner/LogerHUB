@@ -3,6 +3,7 @@ import type { LogEntry, Level } from '@logguber/shared'
 import { LEVELS } from '@logguber/shared'
 import { safeStringify } from './redact'
 import type { ConsoleConfig } from './types'
+import { MOST_VERBOSE, allows, consoleLevelFromEnv, parseLevel } from './levels'
 
 const LEVEL_COLOR: Record<string, string> = {
   debug: '\x1B[35m',
@@ -129,8 +130,16 @@ const NOOP: ConsoleView = {
   close: () => {},
 }
 
-export function createConsoleView(cfg: ConsoleConfig | undefined, service: string): ConsoleView {
-  if (!cfg?.enabled) return NOOP
+export function createConsoleView(input: ConsoleConfig | undefined, service: string): ConsoleView {
+  const fromEnv = consoleLevelFromEnv()
+  // `enabled` unset means "let the environment decide", so `DEBUG=6 node app.js` prints
+  // with no code change — the point of having the variable. An explicit `enabled: false`
+  // still wins, and an explicit `true` prints whatever the environment says.
+  const enabled = input?.enabled ?? (fromEnv.addressed && fromEnv.threshold !== undefined)
+  if (!enabled) return NOOP
+  // Defaulted once, because the body below reads it freely and the environment can now
+  // switch the console on with no config object at all.
+  const cfg: ConsoleConfig = input ?? {}
 
   // stdout is not always a terminal: on a stdio MCP server it is the protocol
   // stream, and one line written there corrupts every frame after it.
@@ -140,7 +149,10 @@ export function createConsoleView(cfg: ConsoleConfig | undefined, service: strin
   // should not have to filter escape codes out of its logs.
   const color = (cfg.color ?? isTty) && !process.env.NO_COLOR
   const label = cfg.label ?? defaultLabel() ?? service
-  const minimum = LEVELS.indexOf((cfg.level ?? 'debug') as Level)
+  // The configured level wins; otherwise the environment decides, so `DEBUG=6 node app.js`
+  // narrows the local echo with no code change. `DEBUG` is only read when it carries an
+  // unambiguous level — see levels.ts for why a boolean-looking value is left alone.
+  const threshold = cfg.level !== undefined ? parseLevel(cfg.level) : fromEnv.threshold ?? MOST_VERBOSE
   // Deliberately NOT tied to `color`. Colour is a preference and is safe to force
   // anywhere; the in-flight block moves the cursor, which only means anything on a
   // real terminal. Written into a file — under PM2, or any redirect — the movement
@@ -335,7 +347,7 @@ export function createConsoleView(cfg: ConsoleConfig | undefined, service: strin
 
   return {
     write(entry) {
-      if (LEVELS.indexOf(entry.level) < minimum) return
+      if (!allows(threshold, entry.level)) return
       const formatted =
         (entry.kind === 'request' ? requestLine(entry) : entry.kind === 'mcp' ? mcpLine(entry) : null) ??
         plainLine(entry)

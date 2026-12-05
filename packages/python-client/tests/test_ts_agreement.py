@@ -25,6 +25,29 @@ def test_loki_limits_match_the_typescript_protocol():
     assert LOKI_LIMITS == ts_number_object(read(PROTOCOL_TS), "LOKI_LIMITS")
 
 
+LEVELS_TS = "client/src/levels.ts"
+
+
+def test_the_syslog_scale_matches_the_typescript_client():
+    """Both clients offer `DEBUG=6`, and it has to mean the same thing in each.
+
+    A scale that drifted would be worse than neither client having the knob: the same
+    number in two deploy files would filter differently, and nothing would say so.
+    """
+    from logerhub.console import SYSLOG_SEVERITY
+
+    assert SYSLOG_SEVERITY == ts_number_object(read(LEVELS_TS), "SYSLOG_SEVERITY")
+
+
+def test_the_environment_variable_names_match():
+    src = read(LEVELS_TS)
+    from logerhub.console import ENV_VARS, SEND_ENV_VAR
+
+    assert list(ENV_VARS) == ts_string_array(src, "CONSOLE_ENV_VARS")
+    # A single string rather than a list, so it is read directly.
+    assert f"'{SEND_ENV_VAR}'" in src
+
+
 REDACT_TS = "client/src/redact.ts"
 
 
