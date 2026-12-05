@@ -33,6 +33,12 @@ export function Panel({
         display: 'flex',
         flexDirection: 'column',
         minHeight,
+        // A flex item shrinks below its content by default, and `min-height` on the item
+        // does not stop it — so inside a column layout these panels collapsed to a few
+        // pixels whenever the ones below them wanted the room. The Summary and Failed
+        // panels on the Tasks page were squashed to a line each. Overflow on the parent
+        // does not help: shrinking happens first.
+        flexShrink: 0,
         minWidth: 0,
         overflow: 'hidden',
       }}
