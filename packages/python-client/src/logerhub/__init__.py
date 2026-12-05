@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+from .console import print_line
+from .logger import Logger, create_logger
 from .protocol import KINDS, LEVELS, wire_level
 
-__all__ = ["KINDS", "LEVELS", "wire_level"]
+__all__ = ["KINDS", "LEVELS", "Logger", "create_logger", "print_line", "wire_level"]
 __version__ = "0.1.0"
