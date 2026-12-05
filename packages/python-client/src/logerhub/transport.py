@@ -33,6 +33,52 @@ DEFAULT_BACKOFF = (500, 30_000)
 DEFAULT_STABLE_MS = 10_000
 
 
+#: What the gateway's own close codes mean, and what to do about each. The codes come from
+#: apps/ingest/src/server.ts, which deliberately keeps the *reason* opaque — "unauthorised"
+#: or "forbidden" and nothing more, because a detailed reason is an oracle for anyone
+#: guessing keys. The code is the part meant to be read, so this is where it gets read.
+CLOSE_CODES: dict[int, str] = {
+    4401: (
+        "the gateway rejected the API key (4401 unauthorised): it is malformed, unknown, "
+        "disabled, or its secret does not match"
+    ),
+    4403: (
+        "the gateway refused this connection (4403 forbidden): the key's service or env "
+        "scope does not cover the service and env you passed, the env is not an acceptable "
+        "shape, or this address is not on the key's IP allowlist"
+    ),
+    4429: (
+        "too many concurrent connections for this key (4429): one process needs very few, "
+        "so this usually means old connections are not being closed"
+    ),
+    1006: (
+        "the connection died without a close frame (1006): a network drop, a proxy idle "
+        "timeout, or something in front of the gateway that is not the gateway"
+    ),
+}
+
+
+def explain_close(payload: object) -> str:
+    """A close frame's payload as a sentence an operator can act on.
+
+    The payload is a 2-byte big-endian code and an optional reason. A frame with neither
+    says only that the gateway hung up, which is still worth saying plainly rather than
+    reporting as a missing hello.
+    """
+    code: int | None = None
+    reason = ""
+    if isinstance(payload, (bytes, bytearray)) and len(payload) >= 2:
+        code = int.from_bytes(bytes(payload[:2]), "big")
+        reason = bytes(payload[2:]).decode("utf-8", "replace")
+    if code is None:
+        return "the gateway closed the connection before sending hello, with no code"
+    known = CLOSE_CODES.get(code)
+    if known is not None:
+        return known
+    suffix = f": {reason}" if reason else ""
+    return f"the gateway closed the connection with code {code} before sending hello{suffix}"
+
+
 class Transport:
     def __init__(
         self,
@@ -167,7 +213,13 @@ class Transport:
             try:
                 self._connect_and_pump()
             except Exception as e:
-                self._report(e)
+                # A close we asked for is not a failure. `close()` sets the flag and then
+                # closes the socket, so whatever recv was in flight raises — and reporting
+                # that put "the gateway closed the connection" on stderr at the end of
+                # every clean shutdown, which is the kind of noise that teaches people to
+                # ignore this channel.
+                if not self._closed:
+                    self._report(e)
             if self._closed:
                 break
             self._fail_in_flight("connection closed")
@@ -223,9 +275,20 @@ class Transport:
                 pass
 
     def _await_hello(self, socket: websocket.WebSocket) -> None:
+        """Wait for the gateway's `hello`, or explain precisely why none came.
+
+        The gateway rejects a connection by *completing* the upgrade and then closing with
+        its own code — 4401 unauthorised, 4403 forbidden, 4429 too many connections. So a
+        refused key arrives here, not as a handshake failure, and the first version of this
+        reported every one of them as "the gateway did not send hello first": true,
+        useless, and actively misleading when the real answer was a typo in an API key.
+
+        `recv()` turns a close frame into an empty string and drops the code, so the frame
+        is read at the level below it, where the code and reason are still there.
+        """
         socket.settimeout(self._hello_timeout)
         try:
-            raw = socket.recv()
+            opcode, frame_data = socket.recv_data_frame(True)
         except websocket.WebSocketTimeoutException as e:
             # Named, rather than left as the library's bare "timed out". A gateway that
             # accepts the socket and says nothing is a specific and diagnosable
@@ -234,9 +297,19 @@ class Transport:
             raise TimeoutError(
                 f"the gateway accepted the connection but sent no hello within {self._hello_timeout:g}s"
             ) from e
-        frame = parse_server_frame(raw)
-        if frame is None or frame.get("t") != "hello":
-            raise RuntimeError("the gateway did not send hello first")
+        except websocket.WebSocketConnectionClosedException as e:
+            raise ConnectionError("the gateway closed the connection without sending hello") from e
+
+        if opcode == websocket.ABNF.OPCODE_CLOSE:
+            raise ConnectionError(explain_close(frame_data.data))
+
+        raw = frame_data.data
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        parsed = parse_server_frame(raw)
+        if parsed is None or parsed.get("t") != "hello":
+            raise RuntimeError(f"the gateway's first frame was not hello: {str(raw)[:120]!r}")
+        frame = parsed
         with self._lock:
             window = frame.get("ackWindow")
             self._ack_window = window if isinstance(window, int) and window >= 1 else HELLO_DEFAULTS["ackWindow"]

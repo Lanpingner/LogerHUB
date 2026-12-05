@@ -471,6 +471,31 @@ Every entry carries an `instance` dimension, defaulting to `socket.gethostname()
 
 HTTP request logging, MCP tool calls and WebSocket instrumentation are in the TypeScript client only. This package does standard log lines, deliberately — ask if you need the others.
 
+## When it will not connect
+
+The gateway refuses a connection by completing the WebSocket upgrade and *then* closing
+with its own code, so a bad key is not a handshake error — it arrives as a close frame on
+an established socket. The client reads the code and says what it means:
+
+| Code | What `on_error` tells you | Where to look |
+|---|---|---|
+| 4401 | the API key is malformed, unknown, disabled, or its secret does not match | the key, and whether it is still enabled in the console |
+| 4403 | the key's service or env scope does not cover what you passed, the env is not an acceptable shape, or this address is not on the key's IP allowlist | `service=`, `env=`, and the key's scopes and allowlist |
+| 4429 | too many concurrent connections for this key | old connections not being closed; one process needs very few |
+| 1006 | the connection died with no close frame | the network, a proxy idle timeout, or something in front of the gateway |
+
+The *reason* text from the gateway is deliberately opaque — `unauthorised` or `forbidden`
+and nothing more, because a detailed reason is an oracle for anyone guessing keys. The code
+is the part meant to be read.
+
+Two other shapes:
+
+- **"sent no hello within 10s"** — the socket was accepted and nothing came back. A
+  half-deployed gateway, a wedged one, or something terminating TLS that is not the
+  gateway.
+- **"first frame was not hello"**, quoting what arrived — usually the wrong address. The
+  url is the gateway's `/v1/stream`, not the console's port.
+
 ## Failure behaviour
 
 | What happens | What the client does |

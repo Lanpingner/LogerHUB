@@ -281,3 +281,96 @@ class TestNothingEscapes:
         time.sleep(0.2)
         assert h.transport.connected() is True, "the thread must survive its own callbacks"
         assert h.send("b2") is True
+
+
+class TestWhenTheGatewayRefuses:
+    """The gateway rejects a key by completing the upgrade and *then* closing with a code.
+
+    So a bad key does not fail the handshake — it arrives as a close frame on an
+    established socket, which is why the first version of this client reported every
+    rejection as "the gateway did not send hello first". True, useless, and actively
+    misleading when the real answer was a typo in an API key.
+    """
+
+    @pytest.mark.parametrize(
+        "code,expected",
+        [
+            (4401, "rejected the API key"),
+            (4403, "forbidden"),
+            (4429, "too many concurrent connections"),
+        ],
+    )
+    def test_the_close_code_is_explained_not_discarded(self, code, expected):
+        harness = Harness(hello_timeout_ms=1000)
+        harness.gateway.reject(code, "opaque")
+        try:
+            harness.transport.start()
+            until(lambda: harness.errors, timeout=5, what="the rejection to be reported")
+            said = " ".join(str(e) for e in harness.errors)
+            assert expected in said
+            # And the old message must not come back.
+            assert "did not send hello first" not in said
+            assert harness.transport.connected() is False
+        finally:
+            harness.close()
+
+    def test_the_code_itself_is_in_the_message(self):
+        harness = Harness(hello_timeout_ms=1000)
+        harness.gateway.reject(4401, "unauthorised")
+        try:
+            harness.transport.start()
+            until(lambda: harness.errors, timeout=5, what="the rejection")
+            assert "4401" in " ".join(str(e) for e in harness.errors)
+        finally:
+            harness.close()
+
+    def test_an_unknown_code_is_still_reported_with_its_number_and_reason(self):
+        harness = Harness(hello_timeout_ms=1000)
+        harness.gateway.reject(4999, "something new")
+        try:
+            harness.transport.start()
+            until(lambda: harness.errors, timeout=5, what="the rejection")
+            said = " ".join(str(e) for e in harness.errors)
+            assert "4999" in said and "something new" in said
+        finally:
+            harness.close()
+
+    def test_a_first_frame_that_is_not_hello_says_what_it_was(self):
+        # Distinct from a close: here the gateway spoke, just not the expected frame, and
+        # quoting it is what tells an operator they are talking to the wrong server.
+        harness = Harness(hello_timeout_ms=1000)
+        harness.gateway.withhold_hello()
+        try:
+            harness.transport.start()
+            until(lambda: harness.gateway.connections > 0, timeout=5, what="a connection")
+            harness.gateway.send_raw('{"t":"ack","id":"nope"}')
+            until(lambda: harness.errors, timeout=5, what="the complaint")
+            said = " ".join(str(e) for e in harness.errors)
+            assert "not hello" in said and "ack" in said
+        finally:
+            harness.close()
+
+
+class TestShutdownIsQuiet:
+    def test_a_clean_close_reports_nothing(self, h):
+        # The socket we close out from under our own recv raises, and reporting that put
+        # "the gateway closed the connection" on stderr at the end of every clean run.
+        # Noise on a channel reserved for real failures teaches people to ignore it.
+        h.start_and_connect()
+        h.send("b1")
+        h.gateway.wait_for_batches(1)
+        h.gateway.ack("b1")
+        until(lambda: h.acks, what="the ack")
+        h.transport.close(timeout=3)
+        time.sleep(0.2)
+        assert h.errors == [], f"a clean shutdown reported: {[str(e) for e in h.errors]}"
+
+    def test_a_real_failure_is_still_reported(self):
+        # The guard must not swallow the thing it sits next to.
+        harness = Harness(hello_timeout_ms=300)
+        harness.gateway.reject(4401, "unauthorised")
+        try:
+            harness.transport.start()
+            until(lambda: harness.errors, timeout=5, what="the rejection")
+        finally:
+            harness.close()
