@@ -350,6 +350,25 @@ await new Promise((resolve_) => upHttp.close(resolve_))
 
 await log.flush()
 await until(() => pushed.length > 0, 'loki push')
+
+// --- and the same thing from the Python client ----------------------------
+// The only check that proves wire compatibility rather than assuming it: the real
+// package, against the real gateway, asserted back through the console's own API. Skipped
+// visibly when the venv is absent, because a silent skip is a check that stops existing.
+const PY = resolve('./packages/python-client/.venv/bin/python')
+const pythonRan = existsSync(PY)
+if (pythonRan) {
+  const py = spawn(PY, ['verify_push.py'], {
+    cwd: resolve('./packages/python-client'),
+    env: { ...process.env, LOGERHUB_URL: 'ws://127.0.0.1:' + GW_PORT + '/v1/stream', LOGERHUB_KEY: apiKey },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  py.stdout.on('data', (d) => process.stdout.write('[py] ' + d))
+  py.stderr.on('data', (d) => process.stdout.write('[py!] ' + d))
+  const code = await new Promise((r) => py.on('exit', r))
+  if (code !== 0) throw new Error('the python client exited ' + code)
+  console.log('python client pushed')
+}
 console.log('client pushed ' + pushed.flatMap((p) => p.streams).length + ' streams')
 
 // --- log in the way the browser does, then fetch every page ---------------
@@ -434,10 +453,19 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
  * it — the WebSocket work added five lines and broke all three at once.
  *   9 requests + 1 error + 1 404 + 1 500               = 12 http
  *   open + one frame + close on the accepted socket     =  3 ws
- *   open + close on the dialled socket                  =  2 ws */
+ *   open + close on the dialled socket                  =  2 ws
+ *   the Python client's plain, two task and secret lines =  4 py (0 when skipped) */
 const HTTP_LINES = 12
 const WS_LINES = 5
-const TOTAL_LINES = HTTP_LINES + WS_LINES
+const PYTHON_LINES = pythonRan ? 4 : 0
+const TOTAL_LINES = HTTP_LINES + WS_LINES + PYTHON_LINES
+/* Error-LEVEL lines, which is a different measurement from the 5xx count: one from the TS
+ * client's `log.error`, one from the Python client's. */
+const ERROR_LINES = 1 + (pythonRan ? 1 : 0)
+/* Distinct `instance` dimensions. The TS client resolves the machine's hostname; the
+ * Python one is pinned to py-verify-1 so these assertions do not depend on the name of the
+ * machine running the suite. */
+const INSTANCES = 1 + (pythonRan ? 1 : 0)
 
 // The whole WebSocket path, end to end: the client instrumented a real server and a
 // real outbound socket, the gateway promoted the ws fields, and the query language's
@@ -532,6 +560,54 @@ for (const [term, expected] of [['task:nightly-import', 9], ['trace:tr-acme', 6]
   })
 }
 
+// What the Python client sent, read back the way the console reads it. Every assertion
+// here is a place the two clients could have disagreed on the wire: the timestamp format,
+// the dims shape, the kind, the redaction.
+if (pythonRan) {
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('instance:py-verify-1'), (b) => {
+    const rows = b.rows ?? []
+    const missing = []
+    if (rows.length !== 4) return ['python rows=' + rows.length + ', wanted 4']
+    const byMsg = Object.fromEntries(rows.map((r) => [r.msg, r]))
+    for (const msg of ['python plain line', 'python task line one', 'python task line two', 'python secret line']) {
+      if (!byMsg[msg]) missing.push('missing: ' + msg)
+    }
+    // The instance dimension, which is what selected these rows at all.
+    if (!rows.every((r) => r.instance === 'py-verify-1')) missing.push('a python row lost its instance')
+    // Python's warning maps to the wire's warn, and critical to fatal.
+    if (byMsg['python task line two']?.level !== 'warn') {
+      missing.push('warning mapped to ' + byMsg['python task line two']?.level + ', wanted warn')
+    }
+    // The task id groups, through the same promotion the TS client's lines use.
+    const tasked = rows.filter((r) => r.taskId === 'py-task-1')
+    if (tasked.length !== 2) missing.push('task_id grouped ' + tasked.length + ' rows, wanted 2')
+    if (byMsg['python task line one']?.company !== 'acme') missing.push('a child dim did not arrive')
+    // The timestamp has to be the same shape the TS client sends, or ordering breaks.
+    if (!rows.every((r) => Number.isFinite(r.ts) && r.ts > 0)) missing.push('a python ts did not parse')
+    return missing
+  })
+
+  // Redaction happens in the client, so nothing secret should exist anywhere in what the
+  // gateway received — not in a field we thought to check, anywhere at all.
+  {
+    const body = JSON.stringify(pushed)
+    const leaked = ['python_sekret', 'python_LEAK'].filter((t) => body.includes(t))
+    checks.push({
+      path: 'the python client redacted before sending',
+      status: 200,
+      ok: leaked.length === 0,
+      missing: leaked.map((t) => 'found ' + t + ' in a pushed stream'),
+    })
+  }
+} else {
+  checks.push({
+    path: 'python client (skipped: packages/python-client/.venv is missing)',
+    status: 200,
+    ok: true,
+    missing: [],
+  })
+}
+
 // Exact per-environment counts, straight from Loki rather than a sample.
 await api('/api/environments?range=24h', (b) => {
   const prod = (b.rows ?? []).find((r) => r.env === 'prod')
@@ -539,7 +615,7 @@ await api('/api/environments?range=24h', (b) => {
   const missing = []
   // 12 lines went in: 11 requests and one error-level line.
   if (prod.lines !== TOTAL_LINES) missing.push('prod lines=' + prod.lines + ', wanted ' + TOTAL_LINES)
-  if (prod.errors !== 1) missing.push('prod errors=' + prod.errors + ', wanted 1')
+  if (prod.errors !== ERROR_LINES) missing.push('prod errors=' + prod.errors + ', wanted ' + ERROR_LINES)
   if (!prod.services.some((s) => s.service === 'public-api')) missing.push('public-api not listed under prod')
   return missing
 })
@@ -552,20 +628,28 @@ await api('/api/services?range=24h', (b) => {
   if (!row) return ['no public-api/prod row']
   const missing = []
   if (row.lines !== TOTAL_LINES) missing.push('lines=' + row.lines + ', wanted ' + TOTAL_LINES)
-  if (row.errors !== 1) missing.push('errors=' + row.errors + ', wanted 1')
-  if (row.instances !== 1) missing.push('instances=' + row.instances + ', wanted 1')
+  if (row.errors !== ERROR_LINES) missing.push('errors=' + row.errors + ', wanted ' + ERROR_LINES)
+  if (row.instances !== INSTANCES) missing.push('instances=' + row.instances + ', wanted ' + INSTANCES)
   return missing
 })
 
 await api('/api/instances?range=24h', (b) => {
   const rows = b.rows ?? []
-  if (rows.length !== 1) return ['wanted exactly one instance, got ' + rows.length]
+  if (rows.length !== INSTANCES) return ['wanted ' + INSTANCES + ' instances, got ' + rows.length]
   const missing = []
-  if (rows[0].lines !== TOTAL_LINES) missing.push('lines=' + rows[0].lines + ', wanted ' + TOTAL_LINES)
-  if (rows[0].service !== 'public-api') missing.push('service=' + rows[0].service)
-  // It reported moments ago, so it must not be flagged quiet.
-  if (rows[0].quietForMs == null) missing.push('no last-seen')
-  else if (rows[0].quietForMs > rows[0].resolutionMs * 2) missing.push('reads as quiet: ' + rows[0].quietForMs + 'ms')
+  // The lines are split across the instances, so the total is what must hold, not any
+  // one row's count. Both clients report to the same service.
+  const lines = rows.reduce((n, r) => n + r.lines, 0)
+  if (lines !== TOTAL_LINES) missing.push('lines across instances=' + lines + ', wanted ' + TOTAL_LINES)
+  if (!rows.every((r) => r.service === 'public-api')) missing.push('an instance reported another service')
+  if (pythonRan && !rows.some((r) => r.instance === 'py-verify-1')) {
+    missing.push("the Python client's instance is missing")
+  }
+  // They reported moments ago, so none may be flagged quiet.
+  for (const row of rows) {
+    if (row.quietForMs == null) missing.push('no last-seen for ' + row.instance)
+    else if (row.quietForMs > row.resolutionMs * 2) missing.push(row.instance + ' reads as quiet')
+  }
   return missing
 })
 
@@ -580,7 +664,7 @@ await api('/api/overview?range=24h', (b) => {
   if (Math.abs((b.serverErrorRate ?? 0) - 1 / 11) > 0.001) missing.push('serverErrorRate=' + b.serverErrorRate)
   // The level-based counter still sees exactly one error, which is what makes
   // the point: these are two different measurements of two different things.
-  if (b.errors !== 1) missing.push('errors=' + b.errors + ', wanted 1')
+  if (b.errors !== ERROR_LINES) missing.push('errors=' + b.errors + ', wanted ' + ERROR_LINES)
   // Two sockets were opened: one accepted, one dialled. Counted at ingest from the open
   // entries, so this is exact rather than a count of the ws lines (of which there are more).
   if (b.wsConnections !== 2) missing.push('wsConnections=' + b.wsConnections + ', wanted 2')
