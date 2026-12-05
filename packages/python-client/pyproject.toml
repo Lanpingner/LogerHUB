@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "logerhub-client"
-version = "0.1.0"
+version = "0.2.0"
 description = "Stream structured logs to a LogerHUB gateway: batched, spooled to disk, redacted before they leave the process."
 readme = "README.md"
 # 3.9 is past end of life. 3.10 is what Ubuntu 22.04 LTS ships, and that LTS is

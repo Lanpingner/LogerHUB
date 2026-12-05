@@ -10,6 +10,54 @@ Python 3.10+. One dependency (`websocket-client`), which has none of its own.
 
 ## Quick start
 
+### One global client, then a handle per job
+
+The shape a worker fleet wants. `init()` once at startup, and every component reaches the
+client without being handed it:
+
+```python
+import logerhub
+
+logerhub.init(                      # once, at startup
+    url="wss://logs.example.com/v1/stream",
+    api_key="lgb_live_…",
+    service="ota-sync",
+    env="prod",
+    spool="/var/lib/ota-sync/logerhub",
+)
+
+job = logerhub.task(work_item_id)   # or logerhub.job(...) — same function
+job.info("Starting work item", meta={"param": param})
+...
+job.info(
+    f"Finished Task {work_item_id} with result {result}",
+    meta={"task": {"ok": result == 0, "result": result, "duration_ms": elapsed_ms}},
+)
+```
+
+`logerhub.task()` is not a new type — it is the child logger with `task_id` already filled
+in, so every line it writes groups into one row on the console's Tasks page. Declaring the
+outcome stays the job's own `meta.task`, because only the job knows it.
+
+The reason to go through a global rather than passing the logger: the job's id is known at
+the top of a worker loop, while the lines come from components several calls down that have
+no business taking a logger parameter. They call `logerhub.get()` or `logerhub.task(id)`.
+
+```python
+def upload_availability(property_id):          # no logger parameter
+    logerhub.get().info(f"Upload Availability for Property = {property_id}")
+```
+
+Calling `init()` twice keeps the first logger and reports the second — closing a live one
+out from under whatever already holds it would drop the lines in its queue. Pass
+`replace=True` if you mean it. A log call made *before* `init()` is discarded with one
+line on stderr saying so: raising would take a worker down at its first log line for a
+startup mistake, and discarding quietly is the failure this client exists to avoid.
+
+### Or an explicit logger
+
+
+
 ```python
 from logerhub import create_logger
 
