@@ -1,42 +1,56 @@
-"""Minimal end-to-end usage. Run against a gateway you can reach:
+"""The worker-fleet shape: one global client, a handle per job.
 
     LOGERHUB_URL=ws://127.0.0.1:8080/v1/stream LOGERHUB_KEY=lgb_… python examples/basic.py
 """
 
 from __future__ import annotations
 
-import logging
 import os
+import time
 
-from logerhub import LogerHubHandler, create_logger
+import logerhub
 
-log = create_logger(
+logerhub.init(
     url=os.environ["LOGERHUB_URL"],
     api_key=os.environ["LOGERHUB_KEY"],
-    service=os.environ.get("LOGERHUB_SERVICE", "example"),
+    service=os.environ.get("LOGERHUB_SERVICE", "ota-sync"),
     env=os.environ.get("LOGERHUB_ENV", "dev"),
-    dims={"region": "eu-west"},
     spool="/tmp/logerhub-example-spool",
     console=True,
 )
 
-# The native API, where dims and meta are first-class.
-log.info("service started", meta={"version": "0.1.0"})
+# Not part of any job, and correctly carries no task id.
+logerhub.get().info("Init synronizer")
 
-# One job's worth of lines, grouped by a task id. Any dimension works; `task_id` is the
-# one the console offers a click for.
-job = log.child(dims={"task_id": "nightly-import"})
-job.info("import started", meta={"source": "s3://bucket/feed.csv"})
-job.warning("3 rows skipped", meta={"reason": "missing customer id"})
-job.info("import finished", meta={"rows": 10_412, "seconds": 38.2})
 
-# Or through `logging`, with no call site rewritten.
-logging.getLogger().addHandler(LogerHubHandler(log))
-logging.getLogger("billing").info("charged %s cents", 1200, extra={"task_id": "nightly-import"})
+def upload_availability(property_id: int) -> None:
+    """A component with no logger parameter, which is the point of the global."""
+    logerhub.get().info(f"Upload Availability for Property = {property_id}")
 
-try:
-    raise ValueError("the invoice total went negative")
-except ValueError:
-    logging.getLogger("billing").exception("could not charge")
 
-log.close()
+for work_item_id, param in [(10462855, 3557898), (10464854, 3558697)]:
+    job = logerhub.task(work_item_id)
+    started = time.monotonic()
+    job.info(f"Starting work item {work_item_id}", meta={"logger": "SLMWebsiteProcessor", "param": param})
+    try:
+        upload_availability(1016)
+        result = 0
+    except Exception:
+        job.exception("Upload Availability failed", meta={"logger": "SLMWebsiteCommunicator"})
+        result = 1
+
+    job.info(
+        f"Finished Task {work_item_id} with result {result}",
+        meta={
+            "logger": "SystaskObject",
+            "task": {
+                "ok": result == 0,
+                "result": result,
+                "duration_ms": (time.monotonic() - started) * 1000,
+                # Finished this run, due again in five minutes.
+                "reschedule_s": 300,
+            },
+        },
+    )
+
+logerhub.close()

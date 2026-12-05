@@ -129,6 +129,13 @@ class Logger:
             merged.update({k: str(v) for k, v in dims.items() if v is not None})
         return Logger(self._core, merged)
 
+    def task(self, task_id: object, **dims: str) -> Logger:
+        """A child bound to one unit of work. `logerhub.task()` without the global."""
+        return self.child(dims={"task_id": str(task_id), **dims})
+
+    #: Same function under the word a worker loop tends to use.
+    job = task
+
     def flush(self, timeout: float = 5.0) -> bool:
         """Cut everything queued and wait for it to be acked. True if it all was."""
         return self._core.flush(timeout)
@@ -455,6 +462,165 @@ def _reset_all_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_all_after_fork)
+
+
+_GLOBAL: Logger | None = None
+_GLOBAL_LOCK = threading.Lock()
+
+
+class _Unconfigured:
+    """What `get()` returns before `init()` has been called.
+
+    Neither of the obvious options is right. Raising would take down a worker at its first
+    log line, deep inside a job, for a configuration mistake made at startup — and a
+    logging library must not be the thing that breaks the program. Silently discarding is
+    worse, because it is the failure this whole client is built to avoid.
+
+    So: accept every call, count them, and say so on stderr once. The lines are gone, but
+    nobody has to wonder why.
+    """
+
+    def __init__(self) -> None:
+        self._discarded = 0
+        self._reported = False
+
+    def _note(self) -> None:
+        self._discarded += 1
+        if self._reported:
+            return
+        self._reported = True
+        try:
+            sys.stderr.write(
+                "[logerhub] a log call was made before logerhub.init(); entries are being "
+                "discarded. Call logerhub.init(url=…, api_key=…, service=…, env=…) at startup.\n"
+            )
+        except Exception:
+            pass
+
+    def log(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    def debug(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    def info(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    def warn(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    warning = warn
+
+    def error(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    def fatal(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    critical = fatal
+
+    def exception(self, *_a: Any, **_kw: Any) -> None:
+        self._note()
+
+    def child(self, *_a: Any, **_kw: Any) -> "_Unconfigured":
+        return self
+
+    def flush(self, *_a: Any, **_kw: Any) -> bool:
+        return True
+
+    def close(self, *_a: Any, **_kw: Any) -> None:
+        return None
+
+    def pending(self) -> int:
+        return 0
+
+    @property
+    def dims(self) -> dict[str, str]:
+        return {}
+
+    @property
+    def discarded(self) -> int:
+        return self._discarded
+
+
+_UNCONFIGURED = _Unconfigured()
+
+
+def init(*, replace: bool = False, **kwargs: Any) -> Logger:
+    """Create the process-wide logger, once, and return it.
+
+    The point of a global here is that a worker's components do not have the logger. A
+    job's id is known at the top of a loop while the lines come from functions three calls
+    down that have no business taking a logger parameter — so they reach for this instead.
+
+    Called twice without `replace=True`, the first logger is kept and the second call
+    reported. Two modules both initialising is a mistake, and the harmful resolution is
+    the other one: closing a live logger out from under whatever is already using it would
+    drop the lines in its queue.
+    """
+    global _GLOBAL
+    with _GLOBAL_LOCK:
+        if _GLOBAL is not None and not replace:
+            existing = _GLOBAL
+            try:
+                existing._core.on_error(
+                    RuntimeError("logerhub.init() was called twice; the first logger is still in use")
+                )
+            except Exception:
+                pass
+            return existing
+        previous = _GLOBAL
+        _GLOBAL = create_logger(**kwargs)
+    if previous is not None:
+        # Outside the lock: close() drains and joins a thread, and holding the lock
+        # through it would block every `get()` in the process for as long as that takes.
+        try:
+            previous.close(2.0)
+        except Exception:
+            pass
+    return _GLOBAL
+
+
+def get() -> Any:
+    """The process-wide logger, or a loud no-op if `init()` has not been called."""
+    with _GLOBAL_LOCK:
+        return _GLOBAL if _GLOBAL is not None else _UNCONFIGURED
+
+
+def task(task_id: Any, **dims: str) -> Any:
+    """A handle for one unit of work, on the process-wide logger.
+
+    Not a new type — it is the child logger that already existed, with the dimension
+    already filled in:
+
+        job = logerhub.task(work_item_id)
+        job.info("Starting work item", meta={"param": param})
+        job.info(f"Finished Task {work_item_id} with result {result}",
+                 meta={"task": {"ok": result == 0, "result": result, "duration_ms": elapsed}})
+
+    Every line it writes carries `task_id`, so the console groups them and the Tasks page
+    shows the job as one row. Declaring the outcome stays the job's own `meta.task`,
+    because only the job knows it.
+
+    The point of going through the global is the shape of a worker: the id is known at the
+    top of a loop and the lines come from components several calls down, which have no
+    business taking a logger parameter. They call this instead.
+    """
+    return get().child(dims={"task_id": str(task_id), **dims})
+
+
+#: `job` reads better in a worker loop, `task` matches the `task_id` field and the
+#: console's page. Same function; use whichever fits the code around it.
+job = task
+
+
+def close(timeout: float = 5.0) -> None:
+    """Close the process-wide logger and forget it. Safe to call when there is none."""
+    global _GLOBAL
+    with _GLOBAL_LOCK:
+        logger, _GLOBAL = _GLOBAL, None
+    if logger is not None:
+        logger.close(timeout)
 
 
 def create_logger(

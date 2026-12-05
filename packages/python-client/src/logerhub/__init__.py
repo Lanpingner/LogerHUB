@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from .console import print_line
 from .handler import LogerHubHandler
-from .logger import Logger, create_logger
+from .logger import Logger, close, create_logger, get, init, job, task
 from .protocol import KINDS, LEVELS, wire_level
 
 __all__ = [
@@ -19,8 +19,13 @@ __all__ = [
     "LEVELS",
     "LogerHubHandler",
     "Logger",
+    "close",
     "create_logger",
+    "get",
+    "init",
+    "job",
     "print_line",
+    "task",
     "wire_level",
 ]
 __version__ = "0.1.0"
