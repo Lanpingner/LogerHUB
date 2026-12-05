@@ -14,6 +14,48 @@ from typing import Any, Mapping
 
 LEVEL_WIDTH = 5
 
+#: Raw ANSI, no dependency. The same codes the TypeScript client uses, so a developer
+#: watching a Node service and a Python worker side by side reads the same colours for the
+#: same severities — which is most of the value of having them.
+LEVEL_COLOR: dict[str, str] = {
+    "debug": "\x1b[35m",   # magenta
+    "info": "\x1b[36m",    # cyan
+    "warn": "\x1b[93m",    # bright yellow
+    "error": "\x1b[31m",   # red
+    "fatal": "\x1b[31m",   # red
+}
+RESET = "\x1b[0m"
+DIM = "\x1b[90m"
+
+
+def colour_wanted(stream: Any = None, environ: Mapping[str, str] | None = None) -> bool:
+    """Whether to emit escape codes.
+
+    The conventions, in the order they override each other:
+
+    - `NO_COLOR` set to anything wins. A pipeline that strips colour should not have to
+      filter escape codes back out of its logs, and no-color.org exists precisely so every
+      tool does not invent its own opt-out.
+    - `FORCE_COLOR` turns it on where the check below would say no, which is what CI logs
+      and `docker logs` need: they are not a TTY and they do render colour.
+    - `TERM=dumb` means a terminal that will not render them.
+    - Otherwise, only when the stream is a real terminal. Redirected to a file, escape
+      codes are garbage someone has to grep around.
+    """
+    env = environ if environ is not None else os.environ
+    if env.get("NO_COLOR"):
+        return False
+    if env.get("FORCE_COLOR"):
+        return True
+    if env.get("TERM", "").lower() == "dumb":
+        return False
+    target = stream if stream is not None else sys.stderr
+    try:
+        return bool(target.isatty())
+    except Exception:
+        # A stream that will not say is not one to write escape codes at.
+        return False
+
 #: Dropped from the printed line: the hostname is the same on every line of a local run,
 #: so it is noise on a developer's screen while still being essential in the gateway.
 LOCAL_NOISE = frozenset({"instance"})
@@ -126,6 +168,21 @@ def resolve_env(environ: Mapping[str, str] | None = None) -> tuple[bool, int | N
     return False, None
 
 
+#: The threshold for what is *sent*, which is a different and heavier setting than the
+#: console's: a line below it never reaches the gateway. Only a namespaced name, and
+#: deliberately not `DEBUG` — a variable half the ecosystem sets for its own reasons must
+#: not be able to decide what this process keeps.
+SEND_ENV_VAR = "LOGERHUB_LEVEL"
+
+
+def send_level_from_env(environ: Mapping[str, str] | None = None) -> int | None:
+    """The send threshold the environment asks for, or None to send everything."""
+    env = environ if environ is not None else os.environ
+    if SEND_ENV_VAR not in env:
+        return None
+    return parse_console_level(env[SEND_ENV_VAR])
+
+
 def level_from_env(environ: Mapping[str, str] | None = None) -> int | None:
     """The console threshold the environment asks for, if any."""
     return resolve_env(environ)[1]
@@ -136,7 +193,7 @@ def wants_console(environ: Mapping[str, str] | None = None) -> bool:
     return resolve_env(environ)[0]
 
 
-def printer_for(threshold: int) -> Any:
+def printer_for(threshold: int, colour: bool | None = None) -> Any:
     """A printer that writes entries at or above `threshold` and drops the rest.
 
     **Only the local console is filtered.** Everything still goes to the gateway, which is
@@ -145,28 +202,44 @@ def printer_for(threshold: int) -> Any:
     both would be a different and much more expensive setting.
     """
 
+    # Resolved once, when the logger is built, rather than per line: `isatty()` is a
+    # syscall and the answer cannot change for the life of the process.
+    painted = colour_wanted() if colour is None else colour
+
     def printer(entry: Mapping[str, Any]) -> None:
         severity = SYSLOG_SEVERITY.get(str(entry.get("level", "info")), SYSLOG_SEVERITY["info"])
         if severity <= threshold:
-            print_entry(entry)
+            print_entry(entry, painted)
 
     return printer
 
 
-def format_entry(entry: Mapping[str, Any]) -> str:
-    level = str(entry.get("level", "info")).upper().ljust(LEVEL_WIDTH)
-    parts = [str(entry.get("ts", "")), level, str(entry.get("msg", ""))]
+def format_entry(entry: Mapping[str, Any], colour: bool = False) -> str:
+    """One line. With `colour`, the level is painted and the timestamp and dims dimmed.
+
+    Only those three: the message keeps the terminal's own colour so it stays the thing
+    the eye lands on, and painting everything would leave nothing emphasised.
+    """
+    name = str(entry.get("level", "info"))
+    level = name.upper().ljust(LEVEL_WIDTH)
+    ts = str(entry.get("ts", ""))
+    if colour:
+        level = LEVEL_COLOR.get(name, "") + level + RESET
+        if ts:
+            ts = DIM + ts + RESET
+    parts = [ts, level, str(entry.get("msg", ""))]
     dims = entry.get("dims")
     if isinstance(dims, dict):
         tail = " ".join(f"{k}={v}" for k, v in dims.items() if k not in LOCAL_NOISE)
         if tail:
-            parts.append(tail)
+            parts.append(DIM + tail + RESET if colour else tail)
     return "  ".join(p for p in parts if p)
 
 
-def print_entry(entry: Mapping[str, Any]) -> None:
+def print_entry(entry: Mapping[str, Any], colour: bool | None = None) -> None:
     try:
-        sys.stderr.write(format_entry(entry) + "\n")
+        painted = colour_wanted() if colour is None else colour
+        sys.stderr.write(format_entry(entry, painted) + "\n")
     except Exception:
         # A terminal that will not take the line must not cost the entry.
         pass

@@ -4,11 +4,14 @@ import time
 
 import pytest
 
-from logerhub import create_logger
+from logerhub import LogerHubHandler, create_logger
 from logerhub.console import (
+    LEVEL_COLOR,
     MOST_VERBOSE,
     SYSLOG_SEVERITY,
     addresses_us,
+    colour_wanted,
+    format_entry,
     level_from_env,
     parse_console_level,
     printer_for,
@@ -224,3 +227,201 @@ class TestThroughTheLogger:
             assert "debug line" not in err and "info line" not in err and "error line" in err
         finally:
             log.close(timeout=2)
+
+
+class TestWhatReachesTheGateway:
+    """The send threshold, which is a different and heavier thing than the console's.
+
+    Through `logging` this already existed: `LogerHubHandler(log, level=…)` and the
+    standard logger level both stop a record before it reaches this client, so nothing is
+    sent. What had no filter was the native path — `log.debug(...)` called directly, which
+    never goes near `logging` — and there was no way to set either from the environment.
+    """
+
+    @pytest.fixture
+    def gateway(self):
+        gw = StubGateway()
+        gw.start()
+        gw.auto_ack(True)
+        yield gw
+        gw.close()
+
+    def build(self, gw, monkeypatch, env: dict[str, str] | None = None, **kw):
+        for name in ("LOGERHUB_CONSOLE_LEVEL", "LOGERHUB_LEVEL", "DEBUG"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in (env or {}).items():
+            monkeypatch.setenv(name, value)
+        return create_logger(
+            url=gw.url, api_key="k", service="s", env="prod",
+            instance=False, register_atexit=False, on_error=lambda e: None, **kw,
+        )
+
+    def sent(self, gw, log) -> list[str]:
+        assert log.flush(timeout=5) is True
+        return [e["msg"] for e in gw.entries()]
+
+    def test_everything_is_sent_by_default(self, gateway, monkeypatch):
+        # A logging client must not quietly decide what is not worth keeping.
+        log = self.build(gateway, monkeypatch)
+        try:
+            log.debug("debug")
+            log.info("info")
+            assert set(self.sent(gateway, log)) == {"debug", "info"}
+        finally:
+            log.close(timeout=2)
+
+    def test_level_info_stops_debug_reaching_the_gateway(self, gateway, monkeypatch):
+        log = self.build(gateway, monkeypatch, level="info")
+        try:
+            log.debug("dropped before the queue")
+            log.info("kept")
+            log.error("kept too")
+            assert set(self.sent(gateway, log)) == {"kept", "kept too"}
+        finally:
+            log.close(timeout=2)
+
+    def test_the_environment_can_set_it(self, gateway, monkeypatch):
+        log = self.build(gateway, monkeypatch, env={"LOGERHUB_LEVEL": "warn"})
+        try:
+            log.info("below")
+            log.warning("at")
+            assert self.sent(gateway, log) == ["at"]
+        finally:
+            log.close(timeout=2)
+
+    def test_debug_is_not_read_for_the_send_threshold(self, gateway, monkeypatch):
+        # A variable half the ecosystem sets for its own reasons must not decide what this
+        # process keeps. The console is one thing; the archive is another.
+        log = self.build(gateway, monkeypatch, env={"DEBUG": "4"})
+        try:
+            log.debug("still sent")
+            assert self.sent(gateway, log) == ["still sent"]
+        finally:
+            log.close(timeout=2)
+
+    def test_code_beats_the_environment(self, gateway, monkeypatch):
+        log = self.build(gateway, monkeypatch, env={"LOGERHUB_LEVEL": "error"}, level="debug")
+        try:
+            log.debug("kept because the code said so")
+            assert self.sent(gateway, log) == ["kept because the code said so"]
+        finally:
+            log.close(timeout=2)
+
+    def test_a_filtered_line_is_not_counted_as_a_dropped_one(self, gateway, monkeypatch):
+        # `droppedSinceLast` means "the queue overflowed and lines were lost", which an
+        # operator should act on. Mixing a configured filter into it makes that number
+        # meaningless.
+        log = self.build(gateway, monkeypatch, level="error")
+        try:
+            for _ in range(20):
+                log.info("filtered")
+            log.error("sent")
+            assert log.flush(timeout=5) is True
+            batches = [b for b in gateway.batches if b.get("t") == "batch"]
+            assert all("droppedSinceLast" not in b for b in batches)
+        finally:
+            log.close(timeout=2)
+
+    def test_the_console_still_shows_what_the_gateway_will_not_get(self, gateway, monkeypatch, capsys):
+        # The combination the ordering exists for: noisy debug on the terminal while the
+        # archive stays clean. Filtering before the print would make the two settings
+        # fight instead of compose.
+        log = self.build(gateway, monkeypatch, level="info", console=True, console_level="debug")
+        try:
+            log.debug("local only")
+            log.info("both")
+            assert "local only" in capsys.readouterr().err
+            assert self.sent(gateway, log) == ["both"]
+        finally:
+            log.close(timeout=2)
+
+    def test_the_handler_level_already_did_this_for_logging_records(self, gateway, monkeypatch):
+        # Pinned here next to the new option so the relationship between the two is
+        # visible: through `logging`, the handler's own level was always enough.
+        import logging
+
+        log = self.build(gateway, monkeypatch)
+        pylogger = logging.getLogger("send.threshold.test")
+        pylogger.setLevel(logging.DEBUG)
+        pylogger.propagate = False
+        handler = LogerHubHandler(log, level=logging.INFO)
+        pylogger.addHandler(handler)
+        try:
+            pylogger.debug("never reaches the client")
+            pylogger.info("does")
+            assert self.sent(gateway, log) == ["does"]
+        finally:
+            pylogger.removeHandler(handler)
+            log.close(timeout=2)
+
+
+class TestColour:
+    """ANSI escapes, no dependency, and the conventions for when not to use them."""
+
+    def entry(self, level: str = "info") -> dict:
+        return {"ts": "2026-12-05T12:19:01.123Z", "level": level, "msg": "m", "dims": {"task_id": "42"}}
+
+    def test_the_level_colours_match_the_typescript_client(self):
+        # Same codes as packages/client/src/console.ts, so a developer watching a Node
+        # service and a Python worker side by side reads the same colours for the same
+        # severities — which is most of the value of having them.
+        assert LEVEL_COLOR == {
+            "debug": "\x1b[35m",
+            "info": "\x1b[36m",
+            "warn": "\x1b[93m",
+            "error": "\x1b[31m",
+            "fatal": "\x1b[31m",
+        }
+
+    def test_colour_paints_the_level_and_dims_the_rest(self):
+        line = format_entry(self.entry("warn"), colour=True)
+        assert "\x1b[93mWARN " in line          # the level
+        assert line.startswith("\x1b[90m")      # the timestamp, dimmed
+        assert "\x1b[90mtask_id=42\x1b[0m" in line
+        # The message keeps the terminal's own colour, so it stays what the eye lands on.
+        assert "\x1b[" not in line.split("  ")[2]
+
+    def test_plain_output_contains_no_escape_codes_at_all(self):
+        assert "\x1b" not in format_entry(self.entry(), colour=False)
+
+    def test_an_unknown_level_is_printed_uncoloured_rather_than_dropped(self):
+        line = format_entry(self.entry("verbose"), colour=True)
+        assert "VERBO" in line
+
+    @pytest.mark.parametrize(
+        "env,expected,why",
+        [
+            ({"NO_COLOR": "1"}, False, "no-color.org: a pipeline should not grep escapes out"),
+            ({"NO_COLOR": "1", "FORCE_COLOR": "1"}, False, "NO_COLOR wins over FORCE_COLOR"),
+            ({"FORCE_COLOR": "1"}, True, "CI logs and docker logs are not a TTY and do render colour"),
+            ({"TERM": "dumb"}, False, "a terminal that will not render them"),
+            ({"TERM": "DUMB"}, False, "case does not matter"),
+            ({}, False, "not a TTY in the test process"),
+        ],
+    )
+    def test_the_conventions(self, env, expected, why):
+        class NotATty:
+            def isatty(self):
+                return False
+
+        assert colour_wanted(NotATty(), env) is expected, why
+
+    def test_a_real_terminal_gets_colour(self):
+        class Tty:
+            def isatty(self):
+                return True
+
+        assert colour_wanted(Tty(), {}) is True
+
+    def test_a_stream_that_will_not_answer_gets_none(self):
+        class Awkward:
+            def isatty(self):
+                raise OSError("detached")
+
+        assert colour_wanted(Awkward(), {}) is False
+
+    def test_console_color_in_code_overrides_the_detection(self, capsys):
+        printer_for(7, colour=True)({"ts": "T", "level": "error", "msg": "painted"})
+        assert "\x1b[31m" in capsys.readouterr().err
+        printer_for(7, colour=False)({"ts": "T", "level": "error", "msg": "plain"})
+        assert "\x1b" not in capsys.readouterr().err
