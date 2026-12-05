@@ -642,7 +642,8 @@ def create_logger(
     batch_max_queue: int = 10_000,
     tls_verify: bool = True,
     ca_file: str | None = None,
-    console: bool | Callable[[dict[str, Any]], None] = False,
+    console: bool | Callable[[dict[str, Any]], None] | None = None,
+    console_level: str | int | None = None,
     on_error: Callable[[Exception], None] | None = None,
     register_atexit: bool = True,
 ) -> Logger:
@@ -660,13 +661,26 @@ def create_logger(
             kwargs["max_age_ms"] = spool_max_age_ms
         spool_handle = open_spool(spool, **kwargs)
 
-    printer: Callable[[dict[str, Any]], None] | None = None
-    if console is True:
-        from .console import print_entry
+    # `console` left unset means "let the environment decide", so `DEBUG=6 python app.py`
+    # turns on a filtered local echo with no code change — which is the point of having an
+    # env var at all. Passing `console=True/False` in code still wins over it.
+    from .console import level_from_env, parse_console_level, printer_for, wants_console
 
-        printer = print_entry
-    elif callable(console):
+    printer: Callable[[dict[str, Any]], None] | None = None
+    if callable(console):
         printer = console
+    else:
+        explicit = parse_console_level(console_level) if console_level is not None else None
+        from_env = level_from_env()
+        if console is True:
+            threshold = explicit if explicit is not None else (from_env if from_env is not None else 7)
+        elif console is False:
+            threshold = None
+        else:
+            # Unset: on only if the environment said something, and off if it said off.
+            threshold = explicit if explicit is not None else (from_env if wants_console() else None)
+        if threshold is not None:
+            printer = printer_for(threshold)
 
     batcher = Batcher(max_entries=batch_max_entries, max_ms=batch_max_ms, max_queue=batch_max_queue)
 

@@ -1,6 +1,7 @@
 """The worker-fleet shape: one global client, a handle per job.
 
-    LOGERHUB_URL=ws://127.0.0.1:8080/v1/stream LOGERHUB_KEY=lgb_… python examples/basic.py
+    DEBUG=6 LOGERHUB_URL=ws://127.0.0.1:8080/v1/stream LOGERHUB_KEY=lgb_… \
+        python examples/basic.py
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ logerhub.init(
     service=os.environ.get("LOGERHUB_SERVICE", "ota-sync"),
     env=os.environ.get("LOGERHUB_ENV", "dev"),
     spool="/tmp/logerhub-example-spool",
-    console=True,
+    # No `console` argument: DEBUG decides. DEBUG=6 for info and higher on the terminal.
 )
 
 # Not part of any job, and correctly carries no task id.
