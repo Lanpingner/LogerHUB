@@ -1,0 +1,545 @@
+"""The public API, and the loop that moves entries from the queue to the socket.
+
+Two decisions shape everything here.
+
+**Redaction happens on the calling thread.** `log.info()` redacts, truncates and freezes
+the entry before it is queued. That costs the caller a dict walk, and buys two things the
+alternative cannot: a caller is free to keep mutating the dict it just passed, and no
+secret ever sits in a queue waiting to be scrubbed by a thread that might not get there.
+
+**The sender thread starts on the first entry, not in `create_logger`.** Constructing a
+logger at import time is normal, and under `gunicorn --preload` or Celery that import
+happens before the fork — where a thread created eagerly would be lost in every worker
+while the parent's logger looked healthy.
+"""
+
+from __future__ import annotations
+
+import atexit
+import os
+import socket as socket_module
+import sys
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+from .batcher import Batcher
+from .protocol import now_ts, wire_level
+from .redact import redact, safe_json, truncate_json
+from .spool import Spool, open_spool
+
+MAX_INSTANCE_LENGTH = 64
+DEFAULT_META_BYTES = 8192
+#: How long `log()` is willing to be slowed by another thread's bookkeeping. Generous,
+#: because contention here is microseconds; bounded, because a logging call must never be
+#: the thing that wedges a request.
+LOCK_TIMEOUT = 2.0
+
+
+def _rate_limited_stderr() -> Callable[[Exception], None]:
+    """The default `on_error`: one line, then quiet for a minute.
+
+    Writes to stderr rather than through `logging`, which would be a loop when a
+    LogerHubHandler is installed on the root logger. Rate-limited because the failure this
+    reports is usually "the gateway is unreachable", which is true thousands of times a
+    second and useful once.
+    """
+    state = {"last": 0.0, "suppressed": 0}
+
+    def report(e: Exception) -> None:
+        now = time.monotonic()
+        if now - state["last"] < 60:
+            state["suppressed"] += 1
+            return
+        suppressed = state["suppressed"]
+        state["last"], state["suppressed"] = now, 0
+        tail = f" ({suppressed} more suppressed)" if suppressed else ""
+        try:
+            sys.stderr.write(f"[logerhub] {type(e).__name__}: {e}{tail}\n")
+        except Exception:
+            pass
+
+    return report
+
+
+class Logger:
+    """Created by `create_logger`. Safe to call from any thread, and from any number."""
+
+    def __init__(self, core: _Core, dims: Mapping[str, str]) -> None:
+        self._core = core
+        self._dims = dict(dims)
+
+    # -- the API ---------------------------------------------------------------
+
+    def log(
+        self,
+        level: str,
+        msg: object,
+        *,
+        dims: Mapping[str, str] | None = None,
+        meta: Mapping[str, Any] | None = None,
+        kind: str | None = None,
+    ) -> None:
+        """Record one entry. Never raises, never blocks on the network."""
+        self._core.accept(wire_level(level), msg, self._dims, dims, meta, kind)
+
+    def debug(self, msg: object, **kw: Any) -> None:
+        self.log("debug", msg, **kw)
+
+    def info(self, msg: object, **kw: Any) -> None:
+        self.log("info", msg, **kw)
+
+    def warn(self, msg: object, **kw: Any) -> None:
+        self.log("warn", msg, **kw)
+
+    #: Python's spelling of `warn`. Both exist because `logging` uses this one and a
+    #: service's own code uses either; mapping them is cheaper than being right once.
+    warning = warn
+
+    def error(self, msg: object, **kw: Any) -> None:
+        self.log("error", msg, **kw)
+
+    def fatal(self, msg: object, **kw: Any) -> None:
+        self.log("fatal", msg, **kw)
+
+    #: Python's spelling of `fatal`.
+    critical = fatal
+
+    def exception(self, msg: object, **kw: Any) -> None:
+        """Log at error level with the active exception attached, as `logging` does."""
+        meta = dict(kw.pop("meta", None) or {})
+        info = sys.exc_info()
+        if info[1] is not None:
+            import traceback
+
+            meta.setdefault(
+                "error",
+                {
+                    "type": type(info[1]).__name__,
+                    "message": str(info[1]),
+                    "stack": "".join(traceback.format_exception(*info)),
+                },
+            )
+        self.log("error", msg, meta=meta, **kw)
+
+    def child(self, dims: Mapping[str, str] | None = None) -> Logger:
+        """A logger over the same stream with extra dimensions. It owns nothing."""
+        merged = dict(self._dims)
+        if dims:
+            merged.update({k: str(v) for k, v in dims.items() if v is not None})
+        return Logger(self._core, merged)
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Cut everything queued and wait for it to be acked. True if it all was."""
+        return self._core.flush(timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Final drain. Undelivered batches go to the spool for the next process."""
+        self._core.close(timeout)
+
+    # -- introspection, for tests and for operators ----------------------------
+
+    @property
+    def dims(self) -> dict[str, str]:
+        return dict(self._dims)
+
+    def pending(self) -> int:
+        """Entries queued but not yet cut into a batch."""
+        return self._core.batcher.pending()
+
+
+class _Core:
+    """Everything one logger and its children share: queue, spool, socket, thread."""
+
+    def __init__(
+        self,
+        *,
+        transport_factory: Callable[[_Core], Any],
+        batcher: Batcher,
+        spool: Spool | None,
+        spool_mode: str,
+        redact_keys: tuple[str, ...],
+        max_meta_bytes: int,
+        on_error: Callable[[Exception], None],
+        console: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        self.batcher = batcher
+        self.spool = spool
+        self.spool_mode = spool_mode
+        self.redact_keys = redact_keys
+        self.max_meta_bytes = max_meta_bytes
+        self.on_error = on_error
+        self.console = console
+
+        self._transport_factory = transport_factory
+        self._transport: Any = None
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._pid = os.getpid()
+        self._unacked: set[str] = set()
+
+    # -- accepting an entry ----------------------------------------------------
+
+    def accept(
+        self,
+        level: str,
+        msg: object,
+        base_dims: Mapping[str, str],
+        call_dims: Mapping[str, str] | None,
+        meta: Mapping[str, Any] | None,
+        kind: str | None,
+    ) -> None:
+        try:
+            entry: dict[str, Any] = {"ts": now_ts(), "level": level, "msg": _as_text(msg)}
+            merged = dict(base_dims)
+            if call_dims:
+                merged.update({k: str(v) for k, v in call_dims.items() if v is not None})
+            if merged:
+                entry["dims"] = merged
+            if kind is not None:
+                entry["kind"] = kind
+            if meta:
+                # Redacted and size-bounded here, on the caller's thread: see the module
+                # docstring. `redact` returns a new structure, so the caller's dict is
+                # theirs to keep mutating.
+                reduced = truncate_json(redact(meta, self.redact_keys), self.max_meta_bytes)
+                if reduced is not None:
+                    entry["meta"] = reduced
+            if self.console is not None:
+                try:
+                    self.console(entry)
+                except Exception as e:
+                    self.on_error(e)
+            self.batcher.add(entry)
+            self._ensure_sender()
+        except Exception as e:
+            # The anti-goal, enforced at the boundary: a logging call cannot take the
+            # application down, whatever was handed to it.
+            try:
+                self.on_error(e)
+            except Exception:
+                pass
+
+    # -- the sender ------------------------------------------------------------
+
+    def _ensure_sender(self) -> None:
+        """Start the sender thread if this process does not have one running."""
+        with self._lock:
+            if self._closed or self._thread is not None:
+                return
+            self._pid = os.getpid()
+            self._transport = self._transport_factory(self)
+            self._transport.start()
+            self._thread = threading.Thread(target=self._run, name="logerhub-pump", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                closed = self._closed
+            try:
+                self._pump()
+            except Exception as e:
+                self.on_error(e)
+            if closed:
+                return
+            # Woken by a full batch, or by max_ms, whichever comes first.
+            self._wake.wait(self.batcher.max_ms / 1000)
+            self._wake.clear()
+
+    def _pump(self) -> None:
+        """One turn: replay the spool, then send what the socket will take.
+
+        Nothing is cut out of the queue unless the transport can accept it. Cutting first
+        and finding the socket down leaves an entry in hand with nowhere to put it, and
+        the first version of this dropped every line logged in the moment before the
+        connection came up — the most common moment in a short-lived process.
+
+        While disconnected the entries simply stay queued, bounded by `max_queue`, where
+        the batcher drops oldest and counts it. One drop policy, in one place.
+        """
+        transport = self._transport
+        if transport is None:
+            return
+        if self.spool is not None and transport.can_send():
+            for batch_id, batch in self.spool.claim(4):
+                if not transport.send(batch_id, safe_json(_with_counters(batch, self.spool))):
+                    self.spool.release(batch_id)
+                    break
+        while transport.can_send() and (frame := self.batcher.cut()) is not None:
+            batch_id = str(frame["id"])
+            if self.spool is not None:
+                pruned = self.spool.pruned_count()
+                if pruned:
+                    frame["prunedBatchesSinceLast"] = pruned
+                if self.spool_mode == "always":
+                    self.spool.push(frame)
+            with self._lock:
+                self._unacked.add(batch_id)
+            if transport.send(batch_id, payload := safe_json(frame)):
+                continue
+            # Lost the race with a close or a full window between can_send and send.
+            with self._lock:
+                self._unacked.discard(batch_id)
+            if self.spool is not None:
+                self.spool.push(frame)
+            else:
+                self.on_error(
+                    RuntimeError("no spool configured: a batch was dropped when the socket went down")
+                )
+            break
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    # -- transport callbacks ---------------------------------------------------
+
+    def on_ack(self, batch_id: str) -> None:
+        with self._lock:
+            self._unacked.discard(batch_id)
+        if self.spool is not None:
+            self.spool.ack(batch_id)
+
+    def on_nack(self, batch_id: str, reason: str, retryable: bool) -> None:
+        with self._lock:
+            self._unacked.discard(batch_id)
+        if retryable:
+            if self.spool is not None:
+                self.spool.release(batch_id)
+            return
+        # A verdict, not a hiccup. Dropped, and said out loud: a batch the gateway refuses
+        # on its merits will be refused every time, and silently discarding it would make
+        # a configuration error look like quiet.
+        if self.spool is not None:
+            self.spool.ack(batch_id)
+        self.on_error(RuntimeError(f"gateway refused batch {batch_id}: {reason}"))
+
+    def on_hello(self, frame: Mapping[str, Any]) -> None:
+        self.batcher.set_limits(frame.get("maxEntriesPerBatch"))
+        self.wake()
+
+    # -- shutdown --------------------------------------------------------------
+
+    def flush(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        self.wake()
+        while time.monotonic() < deadline:
+            with self._lock:
+                outstanding = len(self._unacked)
+            if self.batcher.pending() == 0 and outstanding == 0:
+                return True
+            self.wake()
+            time.sleep(0.02)
+        return False
+
+    def close(self, timeout: float) -> None:
+        self.flush(min(timeout, 2.0))
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            transport, thread = self._transport, self._thread
+        self._wake.set()
+        # Everything still queued goes to the spool, not to the socket: the next process
+        # claims it. This is what makes a restart lossless rather than nearly lossless.
+        if self.spool is not None:
+            for frame in self.batcher.drain():
+                self.spool.push(frame)
+        if transport is not None:
+            transport.close(timeout=timeout)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        if self.spool is not None:
+            self.spool.release_all()
+            self.spool.close()
+
+    # -- fork ------------------------------------------------------------------
+
+    def reset_after_fork(self) -> None:
+        """Make this logger usable in a freshly forked child.
+
+        Threads do not survive `fork`, so the child inherits a logger whose sender exists
+        only as a dead handle. Its queued entries and its spool claims belong to the
+        parent, which is still running and will send them — so the child drops the queue
+        without counting it as a loss, and lets go of the inherited SQLite handle rather
+        than closing it, since closing would flush on a descriptor the parent is using.
+
+        A fresh sender and connection start on the child's first log call.
+
+        **The limit of what this can fix.** If the parent had a *running* sender at the
+        moment of the fork, the child may deadlock on its very first network call —
+        including a connect that never goes through this library at all. The lock is held
+        inside libc by a thread that does not exist in the child, and no Python code can
+        release it; CPython warns about exactly this (`DeprecationWarning: This process is
+        multi-threaded, use of fork() may lead to deadlocks in the child`). Measured here:
+        a raw `websocket.create_connection` in such a child hangs indefinitely.
+
+        This is why the sender starts lazily. A parent that creates a logger and forks
+        before logging anything — which is what `gunicorn --preload` and Celery do — has
+        no thread to inherit a lock from, and the child is safe. A parent that logs first
+        is not, so that case is reported rather than left as a mystery hang.
+        """
+        if self._thread is not None:
+            # Reported, not raised: the child is already in whatever state it is in, and
+            # an exception here would surface at an unrelated call site.
+            try:
+                self.on_error(
+                    RuntimeError(
+                        "forked from a process whose logerhub sender was already running. "
+                        "The child may deadlock on its first network call, in libc rather "
+                        "than in this library. Log only after forking, or call log.close() "
+                        "in the parent before it forks."
+                    )
+                )
+            except Exception:
+                pass
+        self._thread = None
+        self._transport = None
+        self._closed = False
+        self._unacked.clear()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._pid = os.getpid()
+        self.batcher.clear()
+        if self.spool is not None:
+            self.spool.forget_without_closing()
+            self.spool = None
+
+
+def _as_text(msg: object) -> str:
+    if isinstance(msg, str):
+        return msg
+    try:
+        return str(msg)
+    except Exception:
+        return "[unprintable]"
+
+
+def _with_counters(batch: dict[str, Any], spool: Spool) -> dict[str, Any]:
+    pruned = spool.pruned_count()
+    if pruned:
+        batch = {**batch, "prunedBatchesSinceLast": pruned}
+    return batch
+
+
+def resolve_instance(option: str | bool | None) -> str | None:
+    """The host identity stamped on every entry.
+
+    Defaults to the hostname, which inside a container is the container id — the thing an
+    operator actually wants when asking which replica a line came from. `False` opts out.
+    """
+    if option is False:
+        return None
+    if isinstance(option, str):
+        trimmed = option.strip()
+        return trimmed[:MAX_INSTANCE_LENGTH] or None
+    try:
+        name = socket_module.gethostname()
+        return name[:MAX_INSTANCE_LENGTH] if name else None
+    except Exception:
+        return None
+
+
+_LIVE: list[_Core] = []
+
+
+def _reset_all_after_fork() -> None:
+    for core in list(_LIVE):
+        try:
+            core.reset_after_fork()
+        except Exception:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_all_after_fork)
+
+
+def create_logger(
+    *,
+    url: str,
+    api_key: str,
+    service: str,
+    env: str,
+    dims: Mapping[str, str] | None = None,
+    instance: str | bool | None = None,
+    spool: str | None = None,
+    spool_mode: str = "on-failure",
+    spool_max_bytes: int | None = None,
+    spool_max_age_ms: int | None = None,
+    redact_keys: tuple[str, ...] | list[str] = (),
+    max_meta_bytes: int = DEFAULT_META_BYTES,
+    batch_max_entries: int = 500,
+    batch_max_ms: int = 1000,
+    batch_max_queue: int = 10_000,
+    tls_verify: bool = True,
+    ca_file: str | None = None,
+    console: bool | Callable[[dict[str, Any]], None] = False,
+    on_error: Callable[[Exception], None] | None = None,
+    register_atexit: bool = True,
+) -> Logger:
+    """Build a logger. Nothing connects until the first entry is logged."""
+    from .transport import Transport  # here, so `import logerhub` does not need websocket
+
+    report = on_error or _rate_limited_stderr()
+
+    spool_handle: Spool | None = None
+    if spool:
+        kwargs: dict[str, Any] = {"on_error": report}
+        if spool_max_bytes is not None:
+            kwargs["max_bytes"] = spool_max_bytes
+        if spool_max_age_ms is not None:
+            kwargs["max_age_ms"] = spool_max_age_ms
+        spool_handle = open_spool(spool, **kwargs)
+
+    printer: Callable[[dict[str, Any]], None] | None = None
+    if console is True:
+        from .console import print_entry
+
+        printer = print_entry
+    elif callable(console):
+        printer = console
+
+    batcher = Batcher(max_entries=batch_max_entries, max_ms=batch_max_ms, max_queue=batch_max_queue)
+
+    def make_transport(core: _Core) -> Any:
+        return Transport(
+            url=url,
+            api_key=api_key,
+            service=service,
+            env=env,
+            on_ack=core.on_ack,
+            on_nack=core.on_nack,
+            on_hello=core.on_hello,
+            on_error=core.on_error,
+            tls_verify=tls_verify,
+            ca_file=ca_file,
+        )
+
+    core = _Core(
+        transport_factory=make_transport,
+        batcher=batcher,
+        spool=spool_handle,
+        spool_mode=spool_mode if spool_mode in ("on-failure", "always") else "on-failure",
+        redact_keys=tuple(redact_keys),
+        max_meta_bytes=max_meta_bytes,
+        on_error=report,
+        console=printer,
+    )
+    batcher._on_cut = core.wake
+    _LIVE.append(core)
+
+    base = dict(dims or {})
+    resolved = resolve_instance(instance)
+    if resolved is not None:
+        # Under the caller's own dims, deliberately: an explicit `dims={"instance": …}`
+        # is a decision and wins.
+        base = {"instance": resolved, **base}
+
+    if register_atexit:
+        # Daemon thread plus atexit: a crashed or exiting interpreter is never held open
+        # by logging, but an orderly exit still drains.
+        atexit.register(lambda: core.close(2.0))
+    return Logger(core, base)

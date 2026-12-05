@@ -126,6 +126,22 @@ class Transport:
 
     # -- sending ---------------------------------------------------------------
 
+    def can_send(self) -> bool:
+        """True when a batch would be accepted right now.
+
+        The caller asks *before* cutting a batch out of the queue. Cutting first and
+        discovering the socket is down leaves an entry in hand with nowhere to put it —
+        which is how the first version of the pump dropped every line logged in the
+        moments before the connection came up.
+        """
+        with self._lock:
+            return (
+                not self._closed
+                and self._ready
+                and self._socket is not None
+                and len(self._in_flight) < self._ack_window
+            )
+
     def send(self, batch_id: str, payload: str) -> bool:
         """Send a serialised batch frame. False means "not sent — spool it"."""
         with self._lock:
