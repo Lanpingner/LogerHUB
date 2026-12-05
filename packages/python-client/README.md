@@ -277,17 +277,25 @@ uv pip install -e '.[publish]'
 
 rm -rf dist && uv build            # or: python -m build
 twine check dist/*                 # catches a README PyPI will not render
-twine upload --repository testpypi dist/*    # rehearse
+twine upload -r testpypi dist/*    # rehearse
 twine upload dist/*                # the real thing
 ```
 
-The username is the literal `__token__` and the password is a PyPI API token, or put them in `~/.pypirc`:
+`testpypi` there is a literal, not a stand-in for your own value: twine special-cases exactly two repository names, `pypi` (the default) and `testpypi`, and knows their upload URLs without any configuration. Any *other* name has to exist as a section in `~/.pypirc` or twine refuses with "Missing '<name>' section" — that is how a private index is named. To skip the config entirely, give the URL: `--repository-url https://test.pypi.org/legacy/`.
+
+The username is the literal `__token__` and the password is an API token. Both repositories read credentials the same way — a `~/.pypirc` section, `TWINE_USERNAME`/`TWINE_PASSWORD`, or an interactive prompt:
 
 ```ini
 [pypi]
   username = __token__
   password = pypi-...
+
+[testpypi]
+  username = __token__
+  password = pypi-...
 ```
+
+Two sections because **TestPyPI accounts are entirely separate from PyPI ones** — a different registration, and a token from one is rejected by the other.
 
 Two things that make this a one-way door:
 
