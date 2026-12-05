@@ -8,6 +8,7 @@ import IconButton from '@mui/material/IconButton'
 import dynamic from 'next/dynamic'
 import { memo, useMemo, useState } from 'react'
 import { Check, Copy, X } from 'lucide-react'
+import { useConsole } from '../store/console'
 import type { LogRow } from '../lib/types'
 import { C, MONO, latencyColor, statusColor } from '../lib/tokens'
 import { closeCode, type CodeTone } from '../lib/ws-codes'
@@ -21,12 +22,12 @@ const MonacoEditor = dynamic(() => import('@monaco-editor/react'), {
 /** Tabs per entry kind. An MCP call has no headers and no response body, and a
  *  pane that is permanently empty is worse than no pane: it reads as missing
  *  data rather than as a question that does not apply. */
-const HTTP_TABS = ['Overview', 'Request', 'Response', 'Headers', 'Timing', 'Trace', 'Exception', 'Raw JSON'] as const
-const MCP_TABS = ['Overview', 'Arguments', 'Result', 'Timing', 'Error', 'Raw JSON'] as const
+const HTTP_TABS = ['Overview', 'Request', 'Response', 'Headers', 'Timing', 'Related', 'Exception', 'Raw JSON'] as const
+const MCP_TABS = ['Overview', 'Arguments', 'Result', 'Timing', 'Related', 'Error', 'Raw JSON'] as const
 /** A socket has no request, no response and no headers of its own — the handshake's
  *  belong to the connection, not to this line — and a frame has a payload where a
  *  request has a body. `Frame` is absent from the set when the entry is not one. */
-const WS_TABS = ['Overview', 'Connection', 'Frame', 'Error', 'Raw JSON'] as const
+const WS_TABS = ['Overview', 'Connection', 'Frame', 'Related', 'Error', 'Raw JSON'] as const
 type TabName = (typeof HTTP_TABS)[number] | (typeof MCP_TABS)[number] | (typeof WS_TABS)[number]
 
 function section(row: LogRow, name: 'http' | 'mcp' | 'ws'): Record<string, unknown> {
@@ -458,6 +459,7 @@ export const RequestInspector = memo(function RequestInspector({
               <Field label="Request id">{row.requestId}</Field>
             )}
             <Field label="Trace id">{row.traceId}</Field>
+            <Field label="Task id">{row.taskId}</Field>
           </Box>
         ) : null}
 
@@ -514,22 +516,7 @@ export const RequestInspector = memo(function RequestInspector({
 
         {active === 'Timing' ? <Timing row={row} /> : null}
 
-        {active === 'Trace' ? (
-          row.traceId ? (
-            <Box sx={{ p: 3 }}>
-              <Field label="Trace id">{row.traceId}</Field>
-              <Box sx={{ mt: 2, fontSize: 11.5, color: C.muted, lineHeight: 1.7 }}>
-                Searching related spans needs a trace index; for now, query{' '}
-                <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
-                  trace:{row.traceId}
-                </Box>{' '}
-                in the Log Explorer to see every line sharing this trace.
-              </Box>
-            </Box>
-          ) : (
-            <Empty what="trace" hint="This request carried no trace id. Send one as meta.http.trace_id to correlate across services." />
-          )
-        ) : null}
+        {active === 'Related' ? <CorrelationTab row={row} /> : null}
 
         {active === 'Exception' ? (
           err ? (
@@ -831,6 +818,82 @@ function RequestTab({ req }: { req: Record<string, unknown> }) {
           <Json value={body} />
         </Box>
       ) : null}
+    </Box>
+  )
+}
+
+/** The ids that tie this line to others, and a click that selects them.
+ *
+ *  Trace and task are the same mechanism used at two scales: a trace spans services, a
+ *  task is one unit of work's own lines — an import run, a nightly job, a queue message.
+ *  Neither needs an index to be useful, because both are promoted to structured metadata
+ *  at ingest, so the query is a server-side filter rather than a scan. */
+function CorrelationTab({ row }: { row: LogRow }) {
+  const { patchFilters } = useConsole()
+  const ids = [
+    {
+      label: 'Task id',
+      value: row.taskId,
+      term: 'task',
+      blurb: 'Every line from this one unit of work — an import run, a job, a queue message.',
+    },
+    {
+      label: 'Trace id',
+      value: row.traceId,
+      term: 'trace',
+      blurb: 'Every line from this request as it crossed services.',
+    },
+    {
+      label: 'Request id',
+      value: row.requestId,
+      term: 'request',
+      blurb: 'The lines this single request produced.',
+    },
+    {
+      label: 'Connection id',
+      value: row.connectionId,
+      term: 'connection',
+      blurb: 'This socket, from its open to its close.',
+    },
+  ].filter((id) => id.value)
+
+  if (ids.length === 0) {
+    return (
+      <Empty
+        what="correlation id"
+        hint="Nothing ties this line to others. Send a task_id dimension to group a job's lines, or a trace_id to follow a request across services — both are grouped the same way."
+      />
+    )
+  }
+
+  return (
+    <Box sx={{ p: 3 }}>
+      {ids.map((id) => (
+        <Box key={id.term} sx={{ mb: 2.5 }}>
+          <Box
+            onClick={() => patchFilters({ query: id.term + ':' + id.value })}
+            sx={{
+              display: 'inline-flex',
+              alignItems: 'baseline',
+              gap: 1.5,
+              cursor: 'pointer',
+              '&:hover .value': { color: C.accent, textDecoration: 'underline' },
+            }}
+          >
+            <Box sx={{ fontSize: 11, color: C.muted, minWidth: 90 }}>{id.label}</Box>
+            <Box className="value" sx={{ fontFamily: MONO, fontSize: 11.5, color: C.text }}>
+              {id.value}
+            </Box>
+          </Box>
+          <Box sx={{ fontSize: 11, color: C.muted, mt: 0.5, lineHeight: 1.6, maxWidth: 460 }}>
+            {id.blurb} Click to select them, or query{' '}
+            <Box component="code" sx={{ fontFamily: MONO, color: C.text2 }}>
+              {id.term}:{id.value}
+            </Box>
+            .
+          </Box>
+        </Box>
+      ))}
     </Box>
   )
 }

@@ -66,6 +66,10 @@ export const FIELDS = {
   key: { kind: 'meta', label: 'api_key_id', numeric: false, help: 'API key id' },
   request: { kind: 'meta', label: 'request_id', numeric: false, help: 'Request id' },
   trace: { kind: 'meta', label: 'trace_id', numeric: false, help: 'Trace id' },
+  /** One unit of work that produced several lines — an import run, a nightly job, a
+   *  queue message. The same role as `trace` and queried the same way; a trace spans
+   *  services, a task is one job's own lines. */
+  task: { kind: 'meta', label: 'task_id', numeric: false, help: 'Task id: groups the lines of one job' },
   instance: { kind: 'meta', label: 'instance', numeric: false, help: 'Server instance' },
 
   kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request, mcp or ws' },

@@ -3,6 +3,9 @@ dist
 .superpowers/
 apps/ingest/data/
 apps/web/.next/
+apps/site/.next/
+# The marketing site's static export, rebuilt by the Pages workflow.
+apps/site/out/
 
 # Packed tarballs from `pnpm pack`
 *.tgz

@@ -23,6 +23,10 @@ export interface LogRow {
   apiKey?: string
   requestId?: string
   traceId?: string
+  /** One unit of work that produced several lines: an import run, a nightly job, a
+   *  queue message. Treated exactly as `traceId` is — shown, and clickable to select
+   *  every line that shares it. A trace spans services; a task is one job's lines. */
+  taskId?: string
   instance?: string
   /** The address the gateway saw the batch arrive from. Observed server-side,
    *  never sent by the client, so it is the one field a sender cannot shape. */
@@ -120,6 +124,7 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     apiKey: pick('api_key_id'),
     requestId: pick('request_id') ?? (http.request_id as string | undefined),
     traceId: pick('trace_id'),
+    taskId: pick('task_id'),
     instance: pick('instance'),
     // Structured metadata first; the line copy is the fallback, because Loki
     // does not return metadata from every query path.
