@@ -317,6 +317,75 @@ logerhub.init(..., console=False)                         # never echoes, whatev
 Left unset, `console` follows the environment; `console=True` without a level still prints
 everything, as it did before this existed.
 
+### Colour
+
+On by default when stderr is a terminal, with raw ANSI escapes — no extra package. The
+level is painted, the timestamp and dimensions are dimmed, and the message keeps the
+terminal's own colour so it stays the thing your eye lands on. Painting everything would
+leave nothing emphasised.
+
+The codes are the ones the TypeScript client uses, so a Node service and a Python worker
+side by side read the same colour for the same severity:
+
+| | |
+|---|---|
+| `debug` | magenta |
+| `info` | cyan |
+| `warn` | bright yellow |
+| `error`, `fatal` | red |
+
+The conventions, in the order they override each other:
+
+```bash
+NO_COLOR=1      # off, whatever else says — no-color.org
+FORCE_COLOR=1   # on where the TTY check says no: CI logs and `docker logs` do render it
+TERM=dumb       # off
+```
+
+Otherwise it follows `stderr.isatty()`: redirected to a file, escape codes are garbage
+somebody has to grep around. `console_color=True` or `False` in code settles it outright.
+The check runs once when the logger is built, since `isatty()` is a syscall and the answer
+cannot change for the life of the process.
+
+## Choosing what reaches the gateway
+
+Separate from the console, and a much heavier setting: **a line below this threshold is
+gone.** Not echoed somewhere else, not in the archive.
+
+```python
+logerhub.init(..., level="info")       # debug never leaves the process
+```
+
+```bash
+LOGERHUB_LEVEL=info python worker.py
+```
+
+Same scale and names as the console. `DEBUG` is deliberately **not** read for this one — a
+variable half the ecosystem sets for its own reasons must not decide what this process
+keeps.
+
+**Through `logging` you already had this**, and nothing here replaces it:
+
+```python
+logging.getLogger().addHandler(LogerHubHandler(log, level=logging.INFO))
+```
+
+A handler's level stops a record before it ever reaches this client, as do the logger's own
+level and any `addFilter`. What had no filter was the native path — `log.debug(...)` called
+directly, which never goes near `logging` — and neither path could be set from the
+environment. `level=` covers both uniformly.
+
+The default sends everything, because a logging client should not quietly decide what is
+not worth keeping. A line this filter drops is **not** counted in `droppedSinceLast`: that
+number means "the queue overflowed and lines were lost", which is worth acting on, and
+folding a configured filter into it would make it meaningless.
+
+The two thresholds compose, which is the useful part:
+
+```bash
+LOGERHUB_LEVEL=info DEBUG=7 python worker.py   # all of it locally, info and up archived
+```
+
 ## Levels
 
 Python's names and the wire's differ, so both spellings work and map to one wire level:
@@ -385,7 +454,10 @@ create_logger(…, ca_file="/etc/ssl/certs/internal-ca.pem")
 | `max_meta_bytes` | 8192 | |
 | `batch_max_entries`, `batch_max_ms`, `batch_max_queue` | 500, 1000, 10000 | |
 | `tls_verify`, `ca_file` | `True`, `None` | |
-| `console` | `False` | echo entries to **stderr** |
+| `level` | everything | threshold for what reaches the **gateway**; below it the line is gone |
+| `console` | follows `DEBUG` | echo to **stderr**; `True`/`False` overrides the environment |
+| `console_level` | from `DEBUG` | the syslog threshold for that echo |
+| `console_color` | TTY detection | ANSI colour; honours `NO_COLOR` and `FORCE_COLOR` |
 | `on_error` | rate-limited stderr | every internal failure |
 | `register_atexit` | `True` | flush on an orderly exit |
 
