@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { redactBody, truncateJson } from './redact'
+import { queryFrom } from './url-query'
 import type { ConsoleView } from './console'
 import type { Logger, WebSocketLike, WebSocketServerLike, WsClientOptions, WsOptions } from './types'
 
@@ -71,6 +72,9 @@ interface SocketContext {
   messages: 'none' | 'meta' | 'payload'
   maxBytes: number
   pending: boolean
+  /** The handshake url's query string, redacted. Undefined when there was none, or when
+   *  the caller turned capture off. */
+  query?: unknown
   view?: ConsoleView
   /** Already open when we attached, so there is no `open` event left to hear. */
   alreadyOpen?: boolean
@@ -97,6 +101,11 @@ function attachSocket(logger: Logger, socket: WebSocketLike, ctx: SocketContext)
   const base = (event: string): Record<string, unknown> => {
     const ws: Record<string, unknown> = { event, role, connection_id: id, path }
     if (ctx.ip !== undefined) ws.ip = ctx.ip
+    // On the connection's own entries, never on a frame's. The query belongs to the
+    // connection, so repeating it on every frame would pay for it per frame — and a
+    // chatty socket is where that cost is worst. `open`, `close` and `error` are at most
+    // one each per connection, which is also where anyone looks for it.
+    if (ctx.query !== undefined && event !== 'message') ws.query = ctx.query
     return ws
   }
 
@@ -224,6 +233,10 @@ export function createWsInstrumentation(
 ): () => void {
   const messages = opts.messages ?? 'none'
   const maxBytes = resolveMaxBytes(opts.maxPayloadBytes)
+  // On by default, as it is for HTTP requests, and for the same reason: the query is
+  // often the only thing that distinguishes one connection from another — which room,
+  // which symbol, which protocol version — and it is redacted before it leaves.
+  const captureQuery = opts.query !== false
 
   const onConnection = (socket: WebSocketLike, req: IncomingMessage): void => {
     try {
@@ -250,6 +263,10 @@ export function createWsInstrumentation(
     }
     attachSocket(logger, socket, {
       id: resolveId(req),
+      // Still stripped from `path`: a path with the query on it is a different string per
+      // connection, which is exactly what makes per-path grouping useless. The query goes
+      // beside it as data instead, redacted, which is the same split the HTTP middleware
+      // makes between `path` and `req.query`.
       path: (req.url ?? '').split('?')[0],
       role: 'server',
       ip: opts.captureIp === true ? callerIp(req, opts.trustProxyHops ?? 0) : undefined,
@@ -258,6 +275,7 @@ export function createWsInstrumentation(
       maxBytes,
       pending: opts.pending === true,
       view,
+      query: captureQuery ? queryFrom(req.url, maxBytes) : undefined,
       // A `connection` event means the handshake is done: there is no `open` to wait for
       // on this end, so the open entry is written now.
       alreadyOpen: true,
@@ -327,6 +345,10 @@ export function createWsClientInstrumentation(
       maxBytes: resolveMaxBytes(opts.maxPayloadBytes),
       pending: opts.pending === true,
       view,
+      // Read from the socket's own url, not from `opts.url`: that one is a label the
+      // caller chose and may carry no query at all, while the url actually dialled is
+      // what the far end will see.
+      query: opts.query === false ? undefined : queryFrom(dialledUrl(socket) ?? opts.url, resolveMaxBytes(opts.maxPayloadBytes)),
       // `open` has already fired if the socket is connected, and it does not fire twice.
       // readyState 1 is OPEN in every WebSocket implementation; anything else (CONNECTING,
       // CLOSING, CLOSED) either still has its open event coming or never will.
@@ -338,10 +360,16 @@ export function createWsClientInstrumentation(
   return () => {}
 }
 
+/** The url the socket was constructed with, when the implementation exposes one. */
+function dialledUrl(socket: WebSocketLike): string | undefined {
+  const raw = (socket as { url?: unknown }).url
+  return typeof raw === 'string' && raw !== '' ? raw : undefined
+}
+
 /** The path, for grouping: the caller's label, else the socket's own url, else unknown. */
 function resolveClientPath(socket: WebSocketLike, url?: string): string {
-  const raw = typeof url === 'string' && url !== '' ? url : (socket as { url?: unknown }).url
-  if (typeof raw !== 'string' || raw === '') return 'unknown'
+  const raw = typeof url === 'string' && url !== '' ? url : dialledUrl(socket)
+  if (raw === undefined) return 'unknown'
   // Host and path, never the query: a WebSocket url is a common place for a token.
   try {
     const u = new URL(raw)

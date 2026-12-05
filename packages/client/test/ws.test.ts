@@ -42,9 +42,12 @@ afterEach(async () => {
 })
 
 /** A real ws server with the instrumentation attached, plus a logger pointed at a stub gateway. */
-async function harness(opts: Parameters<Logger['instrumentWs']>[1] = {}): Promise<Harness> {
+async function harness(
+  opts: Parameters<Logger['instrumentWs']>[1] = {},
+  loggerOpts: Partial<Parameters<typeof createLogger>[0]> = {},
+): Promise<Harness> {
   const gateway = await createStubGateway()
-  const log = createLogger({ ...base, url: gateway.url })
+  const log = createLogger({ ...base, url: gateway.url, ...loggerOpts })
   await waitFor(() => gateway.conns.length > 0)
 
   const http = createServer()
@@ -168,6 +171,78 @@ describe('a connection this service accepted', () => {
     const entries = await h.ws()
     expect(eventsOf(entries)).toEqual(['open', 'close'])
     expect(entries[1].meta.ws.messages_in).toBe(1)
+  })
+})
+
+describe('the handshake query and the instance', () => {
+  test('the query string is captured as redacted data, with path still clean', async () => {
+    const h = await harness()
+    await connect(h, () => {}, { path: '/feed?room=42&tag=a&tag=b&token=sekret&redirect=' + encodeURIComponent('https://app/cb?code=LEAK') })
+    const open = (await h.ws()).find((e) => e.meta.ws.event === 'open')
+    expect(open?.meta.ws.query).toEqual({
+      room: '42',
+      tag: ['a', 'b'],
+      // Redacted by key…
+      token: '[redacted]',
+      // …and by url value, where no key name gives the secret away.
+      redirect: 'https://app/cb',
+    })
+    expect(open?.meta.ws.path).toBe('/feed')
+    expect(JSON.stringify(await h.ws())).not.toContain('sekret')
+    expect(JSON.stringify(await h.ws())).not.toContain('LEAK')
+  })
+
+  test('it rides the connection entries and not the frames', async () => {
+    // The query belongs to the connection. Repeating it per frame would pay for it per
+    // frame, and a chatty socket is exactly where that is worst.
+    const h = await harness({ messages: 'meta' })
+    await connect(h, async (socket) => {
+      socket.send('one')
+      await waitFor(async () => (await h.ws()).some((e) => e.meta.ws.event === 'message'), 3000)
+    }, { path: '/feed?room=42' })
+    const entries = await h.ws()
+    for (const e of entries) {
+      if (e.meta.ws.event === 'message') expect(e.meta.ws.query).toBeUndefined()
+      else expect(e.meta.ws.query).toEqual({ room: '42' })
+    }
+  })
+
+  test('no query means no field, and query: false turns it off', async () => {
+    const plain = await harness()
+    await connect(plain, () => {})
+    expect((await plain.ws())[0].meta.ws.query).toBeUndefined()
+
+    const off = await harness({ query: false })
+    await connect(off, () => {}, { path: '/feed?room=42' })
+    const entries = await off.ws()
+    expect(entries[0].meta.ws.query).toBeUndefined()
+    expect(entries[0].meta.ws.path).toBe('/feed')
+  })
+
+  test('a __proto__ query key stays data', async () => {
+    const h = await harness()
+    await connect(h, () => {}, { path: '/feed?__proto__=polluted' })
+    const query = (await h.ws())[0].meta.ws.query as Record<string, unknown>
+    expect(Object.hasOwn(query, '__proto__')).toBe(true)
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+  })
+
+  test('every ws entry carries the instance, so a socket is attributable to a replica', async () => {
+    // Not ws-specific plumbing: `instance` is a base dimension, merged into every entry
+    // the logger produces. Pinned here because that is only obvious once you know it, and
+    // "which replica dropped these sockets?" is the question the Instances page answers.
+    const h = await harness({}, { instance: 'replica-7' })
+    await connect(h, () => {})
+    const entries = await h.ws()
+    expect(entries).not.toHaveLength(0)
+    for (const e of entries) expect(e.dims).toMatchObject({ instance: 'replica-7' })
+  })
+
+  test('resolveDims can override the instance, and does not lose it by accident', async () => {
+    const h = await harness({ resolveDims: () => ({ company_id: 'acme' }) }, { instance: 'replica-7' })
+    await connect(h, () => {})
+    // Both: resolveDims adds to the base dimensions rather than replacing them.
+    for (const e of await h.ws()) expect(e.dims).toMatchObject({ instance: 'replica-7', company_id: 'acme' })
   })
 })
 
@@ -433,14 +508,31 @@ describe('a connection this service dialled', () => {
     socket.close()
   })
 
-  test('the url query string is never recorded', async () => {
+  test('the dialled url query is captured redacted, and never lands in the path', async () => {
     const h = await clientHarness()
-    const socket = new WebSocket(h.url + '?token=sekret')
+    const socket = new WebSocket(h.url + '?feed=prices&token=sekret')
     h.log.instrumentWsClient(socket)
     await new Promise<void>((resolve) => socket.once('open', () => resolve()))
     socket.close()
-    await waitFor(async () => (await h.ws()).length > 0, 3000)
+    await waitFor(async () => (await h.ws()).some((e) => e.meta.ws.event === 'close'), 3000)
+    const open = (await h.ws()).find((e) => e.meta.ws.event === 'open')
+    expect(open?.meta.ws.query).toEqual({ feed: 'prices', token: '[redacted]' })
+    expect(String(open?.meta.ws.path)).not.toContain('?')
     expect(JSON.stringify(await h.ws())).not.toContain('sekret')
+  })
+
+  test('the query comes from the url actually dialled, not from the url label', async () => {
+    // `url` is a label the caller chose for grouping; it may carry no query at all, while
+    // the dialled url is what the far end actually saw.
+    const h = await clientHarness()
+    const socket = new WebSocket(h.url + '?room=9')
+    h.log.instrumentWsClient(socket, { url: 'upstream.example/feed' })
+    await new Promise<void>((resolve) => socket.once('open', () => resolve()))
+    socket.close()
+    await waitFor(async () => (await h.ws()).length > 0, 3000)
+    const open = (await h.ws()).find((e) => e.meta.ws.event === 'open')
+    expect(open?.meta.ws.query).toEqual({ room: '9' })
+    expect(open?.meta.ws.path).toBe('upstream.example/feed')
   })
 
   test('frames in both directions are recorded, and an echoed message still arrives', async () => {

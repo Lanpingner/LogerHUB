@@ -1,6 +1,7 @@
 import type { ServerResponse } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { redactBody, redactHeaders, scrubUrlValues, truncateJson } from './redact'
+import { queryFrom } from './url-query'
 import { ulid } from './ulid'
 import { runWithPhases, RESERVED_PHASE_NAMES } from './phases'
 import type { ConsoleView } from './console'
@@ -83,42 +84,6 @@ function requestBody(req: RequestLike, maxBytes: number, allowFields?: string[])
   // No `redactKeys` here on purpose: the logger redacts all of `meta` again, with the custom
   // keys, in `accept` (logger.ts). Custom keys reach request bodies only through that pass.
   return nonEmpty(truncateJson(redactBody(b, { allowFields }), maxBytes))
-}
-
-/**
- * The query string as data, next to the path rather than inside it.
- *
- * Parsed from the raw URL rather than read off `req.query`, for three reasons: it is the
- * same shape whatever query parser Express is configured with (`extended` turns `a[b]=1`
- * into a nested object and `simple` does not), it still exists on a plain
- * `http.createServer` request, and it cannot be rewritten by a handler before the response
- * finishes. A repeated key becomes an array, which is the only lossless rendering of
- * `?tag=a&tag=b`.
- *
- * Redacted by key like a body: a query string is the single commonest place a token is
- * pasted by accident, which is why `path` still has the string stripped off it.
- */
-function requestQuery(req: RequestLike, maxBytes: number): unknown {
-  const raw = req.originalUrl ?? req.url ?? ''
-  const mark = raw.indexOf('?')
-  if (mark < 0) return undefined
-  try {
-    const search = new URLSearchParams(raw.slice(mark + 1))
-    const entries: [string, unknown][] = []
-    for (const key of new Set(search.keys())) {
-      const all = search.getAll(key)
-      entries.push([key, all.length > 1 ? all : all[0]])
-    }
-    // fromEntries, never `out[key] = v`: a literal `?__proto__=x` would otherwise
-    // assign the prototype instead of a key.
-    // Two passes, because they catch different things: scrubUrlValues finds a credential
-    // hidden inside a URL value, where no key name gives it away, and redactBody finds the
-    // ones the key does name. Neither subsumes the other.
-    const scrubbed = scrubUrlValues(Object.fromEntries(entries))
-    return nonEmpty(truncateJson(redactBody(scrubbed), maxBytes))
-  } catch {
-    return undefined
-  }
 }
 
 /**
@@ -346,7 +311,9 @@ export function createExpressMiddleware(
     if (!captureQuery) return out
     // Guarded as one: a malformed URL costs the query and the parameters, never the entry.
     try {
-      const query = requestQuery(req, maxBytes)
+      // `originalUrl` before `url`: a mounted router rewrites `url`, and the query
+      // survives on both, but originalUrl is the one that is always whole.
+      const query = queryFrom(req.originalUrl ?? req.url, maxBytes)
       if (query !== undefined) out.query = query
       const params = requestParams(req, maxBytes)
       if (params !== undefined) out.params = params
