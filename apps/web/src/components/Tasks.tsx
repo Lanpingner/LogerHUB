@@ -571,7 +571,7 @@ export function Tasks() {
                     <Cell right color={task.errors ? C.error : C.muted}>
                       {task.errors || '—'}
                     </Cell>
-                    <Cell color={C.text2}>
+                    <Cell color={C.text2} max={200}>
                       {task.components.length === 0 ? (
                         <Tooltip title="No component recorded. Send the logger name — logging.getLogger('SLMWebsiteProcessor') with the Python handler — and the parts of the job appear here.">
                           <Box component="span" sx={{ color: C.muted, cursor: 'help' }}>
@@ -588,7 +588,14 @@ export function Tasks() {
                         </Tooltip>
                       )}
                     </Cell>
-                    <Cell color={LEVEL_COLOR[task.worstLevel] ?? C.text2}>
+                    {/* The widest content on the page by far — a finish line carries the
+                        result and the reschedule timestamp — so it is capped tighter than
+                        the default and the full text is a hover away. */}
+                    <Cell
+                      color={LEVEL_COLOR[task.worstLevel] ?? C.text2}
+                      max={420}
+                      title={task.exception === undefined ? task.lastMessage : undefined}
+                    >
                       <Reason task={task} />
                     </Cell>
                   </Box>

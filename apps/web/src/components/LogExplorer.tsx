@@ -439,10 +439,16 @@ export function Cell({
   children,
   right,
   color,
+  max = 320,
+  title,
 }: {
   children: React.ReactNode
   right?: boolean
   color?: string
+  /** Widest the content may be before it is ellipsised. */
+  max?: number
+  /** Native tooltip for content that may be cut off. */
+  title?: string
 }) {
   return (
     <Box
@@ -455,13 +461,26 @@ export function Cell({
         color: color ?? C.text2,
         textAlign: right ? 'right' : 'left',
         borderBottom: '1px solid ' + C.border,
-        whiteSpace: 'nowrap',
-        maxWidth: 320,
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
       }}
+      title={title}
     >
-      {children}
+      {/* The constraint lives on an inner block, not on the cell.
+          `max-width` on a `td` is ignored under `table-layout: auto` — the browser sizes
+          each column to its widest `nowrap` content regardless — so this cell carried a
+          `maxWidth: 320` that did nothing, and one long message pushed the whole table
+          past the right edge of the window. A block-level child honours it. */}
+      <Box
+        sx={{
+          maxWidth: max,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          // So a right-aligned cell's ellipsis sits where the text ends.
+          ...(right ? { marginLeft: 'auto', width: 'fit-content', maxWidth: max } : null),
+        }}
+      >
+        {children}
+      </Box>
     </Box>
   )
 }
