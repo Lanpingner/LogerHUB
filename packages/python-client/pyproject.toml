@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "logerhub-client"
+version = "0.1.0"
+description = "Stream structured logs to a LogerHUB gateway: batched, spooled to disk, redacted before they leave the process."
+readme = "README.md"
+# 3.9 is past end of life. 3.10 is what Ubuntu 22.04 LTS ships, and that LTS is
+# supported into 2027, so it is the floor worth paying for. Nothing newer is used.
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["logging", "observability", "loki", "logerhub"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Logging",
+  "Typing :: Typed",
+]
+# One runtime dependency, which itself has none: Python has no stdlib WebSocket
+# client, and owning RFC 6455 masking and the close handshake is not a trade worth
+# making for a library whose job is to never break the program it logs for.
+dependencies = ["websocket-client>=1.7"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "websockets>=12"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/logerhub"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
