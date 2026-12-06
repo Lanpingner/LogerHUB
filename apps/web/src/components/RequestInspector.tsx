@@ -386,7 +386,46 @@ export const RequestInspector = memo(function RequestInspector({
             <Field label="Service">{row.service}</Field>
             <Field label="Environment">{row.env}</Field>
             <Field label="Instance">{row.instance}</Field>
-            <Field label="Source IP">{row.sourceIp}</Field>
+            {/* Two addresses, and the difference is the point. `sourceIp` is where the
+                batch arrived from, observed by the gateway and unforgeable. `callerIp` is
+                who the service says made the request, which is the one an operator
+                usually wants and the one that rests on the service being configured
+                correctly. */}
+            <Field label="Caller IP">
+              {row.callerIp === undefined ? null : (
+                <Tooltip
+                  title={
+                    'Who made the request, as ' +
+                    row.service +
+                    ' reported it — resolved from x-forwarded-for honouring that service\u2019s ' +
+                    'trustProxyHops. Only as trustworthy as that setting: with no trusted hops it is ' +
+                    'the socket\u2019s peer, and with too many a client can name itself. Recorded ' +
+                    'only when the service opted in, because an IP is personal data.'
+                  }
+                  placement="top"
+                >
+                  <Box component="span" sx={{ cursor: 'help' }}>
+                    {row.callerIp}
+                  </Box>
+                </Tooltip>
+              )}
+            </Field>
+            <Field label="Source IP">
+              {row.sourceIp === undefined ? null : (
+                <Tooltip
+                  title={
+                    'Where the gateway saw this batch arrive from — the service itself, not its ' +
+                    'caller. Observed server-side and never sent by the client, so it is the one ' +
+                    'address here that cannot be shaped by whoever sent the line.'
+                  }
+                  placement="top"
+                >
+                  <Box component="span" sx={{ cursor: 'help' }}>
+                    {row.sourceIp}
+                  </Box>
+                </Tooltip>
+              )}
+            </Field>
             <Box sx={{ height: 1, background: C.border, my: 1.5 }} />
             {socket ? (
               <>

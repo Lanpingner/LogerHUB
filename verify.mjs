@@ -297,7 +297,9 @@ for (const [company, user, n] of [['acme', 'u_1', 6], ['globex', 'u_7', 3]]) {
       dims: { company_id: company, user_id: user, api_key_id: 'k_live', trace_id: 'tr-' + company, task_id: 'nightly-import' },
       // `path` as well as `route`: the real middleware always sends both, and without it
       // this harness could not notice a path term matching nothing.
-      meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 200, duration_ms: 20 + i } },
+      // `ip` is what the middleware records with captureIp: the end user, as the service
+      // resolved them. Distinct from the source_ip the gateway observes for the batch.
+      meta: { http: { method: 'GET', path: '/v1/users', route: '/v1/users', status: 200, duration_ms: 20 + i, ip: '203.0.113.7' } },
     })
   }
 }
@@ -495,6 +497,15 @@ await api('/api/search?range=24h&limit=500&q=', (b) => {
   const missing = want.filter((t) => !msgs.includes(t))
   const dims = (b.rows ?? []).some((r) => r.company === 'acme' && r.user === 'u_1')
   if (!dims) missing.push('a row carrying company acme / user u_1')
+  // The two addresses are different things and both have to survive the round trip: the
+  // caller the service reported, and the sender the gateway observed for itself.
+  const withIps = (b.rows ?? []).find((r) => r.callerIp !== undefined)
+  if (!withIps) missing.push('no row carried a caller ip')
+  else {
+    if (withIps.callerIp !== '203.0.113.7') missing.push('callerIp=' + withIps.callerIp)
+    if (!withIps.sourceIp) missing.push('a row with a caller ip lost its source ip')
+    if (withIps.sourceIp === withIps.callerIp) missing.push('the two addresses collapsed into one')
+  }
   return missing
 })
 
