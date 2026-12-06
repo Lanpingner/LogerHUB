@@ -31,6 +31,17 @@ export interface LogRow {
   /** The address the gateway saw the batch arrive from. Observed server-side,
    *  never sent by the client, so it is the one field a sender cannot shape. */
   sourceIp?: string
+  /**
+   * Who made the request, as the service reported it — `meta.http.ip` from the Express
+   * middleware's `captureIp`, or `meta.ws.ip` for a socket.
+   *
+   * A different thing from `sourceIp`, and less trustworthy by nature: this is the end
+   * user, resolved from `x-forwarded-for` honouring the service's `trustProxyHops`, which
+   * means it rests on that service being configured correctly. `sourceIp` is where the
+   * batch came from and cannot be forged. Present only when the service opted in, because
+   * an IP is personal data.
+   */
+  callerIp?: string
   /** MCP tool call fields. Present only on a `kind: 'mcp'` row; `duration`
    *  above is shared with HTTP, which is why `duration:` spans both. */
   tool?: string
@@ -129,6 +140,9 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     // Structured metadata first; the line copy is the fallback, because Loki
     // does not return metadata from every query path.
     sourceIp: meta.source_ip ?? (payload?._source_ip as string | undefined),
+    // The service's own view of its caller. Not promoted to structured metadata — it is
+    // unbounded and nothing queries it — so it is read from the line body only.
+    callerIp: (http.ip ?? ws.ip) as string | undefined,
     msg,
     payload,
   }
