@@ -61,3 +61,60 @@ it('closes only the connections for a removed service', async () => {
   expect(nginxOpen).toBe(true)
   nginx.ws.close()
 }, 30_000)
+
+it('refuses a batch for a removed service even when no reload arrives', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'scope-'))
+  const db = join(dir, 'db.sqlite')
+  const out = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'seed.ts'), 'key', 'edge', 'edge-nginx,edge-apache', 'prod'], {
+    env: { ...process.env, LOGGUBER_DB: db }, encoding: 'utf8',
+  })
+  const key = /lgb_[\w-]+_[\w-]+/.exec(out.stdout)?.[0]
+  const port = 20000 + Math.floor(Math.random() * 20000)
+  child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'server.ts')], {
+    env: { ...process.env, PORT: String(port), LOGGUBER_DB: db, CONSOLE_SECRET: 's3cret-console', BOOTSTRAP_ADMIN: 'off', GEOIP: 'off', LOKI_URL: 'http://127.0.0.1:1' },
+    stdio: 'ignore',
+  })
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch('http://127.0.0.1:' + port + '/health')).ok) break } catch {}
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/v1/stream?service=edge-apache&env=prod', { headers: { authorization: 'Bearer ' + key } })
+  const frames: string[] = []
+  const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)))
+  await new Promise<void>((r) => ws.on('message', (m) => { frames.push(String(m)); r() }))
+
+  // The console's edit lands in the database, but its notice to the gateway is lost.
+  const sql = new DatabaseSync(db)
+  sql.prepare('UPDATE api_keys SET service_scope = ?').run(JSON.stringify(['edge-nginx']))
+  sql.close()
+
+  ws.send(JSON.stringify({ t: 'batch', id: 'b1', entries: [{ ts: new Date().toISOString(), level: 'info', msg: 'hi' }] }))
+  expect(await closed).toBe(4403)
+  expect(frames.some((f) => f.includes('"ack"'))).toBe(false)
+}, 30_000)
+
+it('refuses a batch on a key revoked without a reload', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'scope-'))
+  const db = join(dir, 'db.sqlite')
+  const out = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'seed.ts'), 'key', 'edge', 'edge-nginx', 'prod'], {
+    env: { ...process.env, LOGGUBER_DB: db }, encoding: 'utf8',
+  })
+  const key = /lgb_[\w-]+_[\w-]+/.exec(out.stdout)?.[0]
+  const port = 20000 + Math.floor(Math.random() * 20000)
+  child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'server.ts')], {
+    env: { ...process.env, PORT: String(port), LOGGUBER_DB: db, CONSOLE_SECRET: 's3cret-console', BOOTSTRAP_ADMIN: 'off', GEOIP: 'off', LOKI_URL: 'http://127.0.0.1:1' },
+    stdio: 'ignore',
+  })
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch('http://127.0.0.1:' + port + '/health')).ok) break } catch {}
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  const ws = new WebSocket('ws://127.0.0.1:' + port + '/v1/stream?service=edge-nginx&env=prod', { headers: { authorization: 'Bearer ' + key } })
+  const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)))
+  await new Promise<void>((r) => ws.once('message', () => r()))
+  const sql = new DatabaseSync(db)
+  sql.prepare('UPDATE api_keys SET disabled_at = ?').run(Date.now())
+  sql.close()
+  ws.send(JSON.stringify({ t: 'batch', id: 'b1', entries: [{ ts: new Date().toISOString(), level: 'info', msg: 'hi' }] }))
+  expect(await closed).toBe(4401)
+}, 30_000)

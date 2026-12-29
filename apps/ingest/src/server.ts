@@ -277,6 +277,18 @@ wss.on('connection', (ws: WebSocket, _req: IncomingMessage, conn: Conn) => {
         return // malformed JSON: ignore rather than killing the stream
       }
       if (frame?.t !== 'batch') return
+      // A socket already closing stores nothing more.
+      if (ws.readyState !== ws.OPEN) return
+      // The key as it is now, not as it was at the handshake: a revocation or a service
+      // removed in the console is enforced here even if the console's reload never
+      // arrived. One indexed SQLite read per batch. Nothing is acked, so the sender keeps
+      // the batch.
+      const key = store.keyByKeyId(conn.keyId)
+      if (!key || key.disabled_at) { ws.close(4401, 'unauthorised'); return }
+      if (!key.service_scope.includes(conn.service) || (key.env_scope && !key.env_scope.includes(conn.env))) {
+        ws.close(4403, 'forbidden')
+        return
+      }
       if (!allowBatch(conn.keyId)) {
         if (ws.readyState === ws.OPEN) {
           ws.send(JSON.stringify({ t: 'nack', id: frame.id, reason: 'rate limited', retryable: true }))
