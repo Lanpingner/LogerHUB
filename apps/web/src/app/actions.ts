@@ -14,9 +14,10 @@ import {
   saveSettings,
   setOperatorPassword,
   setKeyServices,
+  setServiceLevels,
   settings,
 } from '../lib/store'
-import { SCOPE_ITEM, parseServices, scopeList } from '../lib/key-scope'
+import { SCOPE_ITEM, parseLevelChoice, parseServices, scopeList } from '../lib/key-scope'
 
 const INGEST_URL = (process.env.INGEST_INTERNAL_URL ?? 'http://localhost:8080').replace(/\/$/, '')
 const CONSOLE_SECRET = process.env.CONSOLE_SECRET ?? ''
@@ -55,18 +56,48 @@ async function requireSession() {
   return operator
 }
 
-/** A revoked key must also lose its open sockets, not merely fail its next handshake. */
-async function notifyGateway(): Promise<void> {
-  if (!CONSOLE_SECRET) return
+/** A revoked key must also lose its open sockets, not merely fail its next handshake.
+ *  Returns the gateway's answer, or undefined when it could not be reached. */
+async function notifyGateway(): Promise<{ closed?: number; configured?: number } | undefined> {
+  if (!CONSOLE_SECRET) return undefined
   try {
-    await fetch(INGEST_URL + '/internal/reload', {
+    const res = await fetch(INGEST_URL + '/internal/reload', {
       method: 'POST',
       headers: { 'x-console-secret': CONSOLE_SECRET },
       cache: 'no-store',
     })
+    return res.ok ? ((await res.json()) as { closed?: number; configured?: number }) : undefined
   } catch {
     // The gateway also polls the config version, so a missed call costs seconds.
+    return undefined
   }
+}
+
+/**
+ * Sets a service's send and print levels. They win over the hosts' own settings; an empty
+ * choice hands that level back to the hosts. Open connections get the change at once, and
+ * every later connection gets it on connect.
+ */
+export async function setServiceLevelsAction(
+  service: string,
+  sendRaw: string,
+  printRaw: string,
+): Promise<{ ok: true; configured: number | null } | { ok: false; error: string }> {
+  await requireOperator()
+  if (!SCOPE_ITEM.test(service)) return { ok: false, error: 'That is not a service name.' }
+  const send = parseLevelChoice(sendRaw)
+  const print = parseLevelChoice(printRaw)
+  if (send === 'invalid' || print === 'invalid') return { ok: false, error: 'Levels are debug, info, warn, error or fatal.' }
+  try {
+    setServiceLevels(service, { ...(send ? { send } : {}), ...(print ? { print } : {}) })
+  } catch (e) {
+    const ref = reportFailure('setServiceLevelsAction', e)
+    return { ok: false, error: `The levels could not be saved (ref ${ref}). The reason is in: docker compose logs web | grep ${ref}` }
+  }
+  const answer = await notifyGateway()
+  revalidatePath('/services')
+  // null: saved, but the gateway was not reached; connections pick it up when they reconnect.
+  return { ok: true, configured: answer?.configured ?? null }
 }
 
 export async function revokeKeyAction(id: string): Promise<void> {

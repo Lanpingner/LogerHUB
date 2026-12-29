@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { parseServiceLevels, type ServiceLevels } from '@logguber/shared'
 
 const DB_FILE = process.env.LOGGUBER_DB ?? '../ingest/data/logguber.db'
 
@@ -346,4 +347,37 @@ export function knownServices(): string[] {
     if (t.label && t.label !== 'unknown') set.add(t.label)
   }
   return [...set].sort()
+}
+
+/** Every service the console sets levels for. A stored value that is not a level is left
+ *  out, as the gateway leaves it out. */
+export function serviceLevelsAll(): Record<string, ServiceLevels> {
+  try {
+    return withDb((db) => {
+      const rows = db.prepare('SELECT service, send_level, print_level FROM service_levels').all() as { service: string; send_level: string | null; print_level: string | null }[]
+      const out: Record<string, ServiceLevels> = {}
+      for (const r of rows) {
+        const l = parseServiceLevels({ send: r.send_level ?? undefined, print: r.print_level ?? undefined })
+        if (l && (l.send || l.print)) out[r.service] = l
+      }
+      return out
+    })
+  } catch {
+    // A database from before central levels has no table yet: nothing is set.
+    return {}
+  }
+}
+
+/** Sets a service's levels. Neither set removes the service, handing both back to its hosts. */
+export function setServiceLevels(service: string, levels: ServiceLevels): void {
+  withDb((db) => {
+    if (!levels.send && !levels.print) {
+      db.prepare('DELETE FROM service_levels WHERE service = ?').run(service)
+      return
+    }
+    db.prepare(
+      `INSERT INTO service_levels (service, send_level, print_level, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(service) DO UPDATE SET send_level = excluded.send_level, print_level = excluded.print_level, updated_at = excluded.updated_at`,
+    ).run(service, levels.send ?? null, levels.print ?? null, Date.now())
+  }, false)
 }

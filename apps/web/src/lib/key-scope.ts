@@ -1,3 +1,5 @@
+import { LEVELS, type Level } from '@logguber/shared'
+
 /** Matches the gateway's own check, so a key the console issues cannot be unusable. */
 export const SCOPE_ITEM = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 
@@ -12,4 +14,12 @@ export function parseServices(raw: string): { ok: true; services: string[] } | {
   if (services.length === 0) return { ok: false, error: 'Name at least one service the key may write.' }
   if (!services.every((v) => SCOPE_ITEM.test(v))) return { ok: false, error: 'Service names must be alphanumeric.' }
   return { ok: true, services }
+}
+
+/** One level from the console's dropdown: a level, `undefined` for "set on the host", or
+ *  'invalid' for anything else. */
+export function parseLevelChoice(raw: string): Level | undefined | 'invalid' {
+  const v = raw.trim()
+  if (v === '') return undefined
+  return (LEVELS as readonly string[]).includes(v) ? (v as Level) : 'invalid'
 }

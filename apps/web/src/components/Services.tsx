@@ -3,6 +3,7 @@
 import Box from '@mui/material/Box'
 import { useEffect, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { ServiceLevelsPanel } from './ServiceLevels'
 import { useConsole } from '../store/console'
 import { C } from '../lib/tokens'
 import { TimeRangeSelector } from './TimeRangeSelector'
@@ -112,6 +113,9 @@ export function Services() {
             </Box>
           </Box>
         </Panel>
+        <Box sx={{ mt: 2 }}>
+          <ServiceLevelsPanel />
+        </Box>
       </Box>
     </Box>
   )
