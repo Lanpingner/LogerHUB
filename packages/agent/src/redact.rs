@@ -104,7 +104,7 @@ fn walk(v: Value, depth: usize) -> Value {
             // An http(s) url the `url` crate reads is scrubbed exactly; anything else gets the
             // free-text scrub — every authority's userinfo and every query and fragment go —
             // rather than a guess at whether it is a url.
-            Container::NotJson => Value::String(scrub_url(&s).unwrap_or_else(|| scrub_text(&s))),
+            Container::NotJson => Value::String(scrub_url(&s).unwrap_or_else(|| scrub_value(&s))),
         },
         Value::Array(items) => Value::Array(items.into_iter().map(|i| walk(i, depth + 1)).collect()),
         Value::Object(map) => Value::Object(
@@ -143,30 +143,43 @@ fn container(s: &str) -> Container {
 /// A query or fragment runs to the next whitespace. Not to a quote: a quote is legal inside
 /// a query, and stopping there leaves the rest of it in the line.
 static QUERY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([?#])\S*").expect("query regex"));
-/// Every `//authority`, up to the next `/` or whitespace: each url in a value, scheme-relative
-/// ones included, however many there are.
-static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//([^/\s]*)").expect("authority regex"));
+/// Every `//authority` in a raw log line, up to the next `/` or whitespace.
+static AUTHORITY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//([^/\s]*)").expect("authority regex"));
+/// Every `//authority` in one decoded value, up to the next `/`: decoding puts spaces back,
+/// so whitespace does not end anything here.
+static AUTHORITY_IN_VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//([^/]*)").expect("authority regex"));
 
 /// An authority without its userinfo. When it holds both an `@` and a `?` or `#`, there is
-/// no telling `u:p?w@h` from `h?email=a@b` by looking, so the whole authority goes.
+/// no telling `u:p?w@h` from `h?email=a@b` by looking, so the whole authority goes — and
+/// the marker ends in `?`, so the query cut that follows removes everything after it too.
 fn scrub_authority(auth: &str) -> String {
     match auth.rfind('@') {
-        Some(_) if auth.contains(['?', '#']) => REDACTED.to_string(),
+        Some(_) if auth.contains(['?', '#']) => format!("{REDACTED}?"),
         Some(at) => auth[at + 1..].to_string(),
         None => auth.to_string(),
     }
 }
 
-fn strip_userinfo(t: &str) -> String {
-    AUTHORITY.replace_all(t, |c: &regex::Captures| format!("//{}", scrub_authority(&c[1]))).into_owned()
+fn strip_userinfo(t: &str, authority: &Regex) -> String {
+    authority.replace_all(t, |c: &regex::Captures| format!("//{}", scrub_authority(&c[1]))).into_owned()
 }
 
-/// Free text with every url's userinfo removed and every query and fragment replaced by
-/// `?[redacted]` / `#[redacted]`. For a line no parser understood, and for any value that
-/// is not a plain http(s) url: nothing in it can be redacted by key, so everything that
-/// might hold a credential goes.
+/// Free text with every url's userinfo removed and every query and fragment, to the next
+/// whitespace, replaced by `?[redacted]` / `#[redacted]`. For a raw line no parser
+/// understood: nothing in it can be redacted by key, so whatever might hold a credential goes.
 pub fn scrub_text(t: &str) -> String {
-    QUERY_IN_TEXT.replace_all(&strip_userinfo(t), "$1[redacted]").into_owned()
+    QUERY_IN_TEXT.replace_all(&strip_userinfo(t, &AUTHORITY_IN_TEXT), "$1[redacted]").into_owned()
+}
+
+/// One decoded value that is not a plain http(s) url: every userinfo removed, and cut at
+/// its first `?` or `#` to the end. Not a guess at whether it is a url — prose with a
+/// question mark is cut too, which is the price of never guessing wrong the other way.
+fn scrub_value(v: &str) -> String {
+    let v = strip_userinfo(v, &AUTHORITY_IN_VALUE);
+    match v.find(['?', '#']) {
+        Some(i) => format!("{}{REDACTED}", &v[..=i]),
+        None => v,
+    }
 }
 
 /// `scrub_url`, failing closed: a value it cannot parse — another scheme, a relative url, a
@@ -175,7 +188,7 @@ pub fn scrub_url_strict(raw: &str) -> String {
     if let Some(s) = scrub_url(raw) {
         return s;
     }
-    let s = strip_userinfo(raw);
+    let s = scrub_value(raw);
     s.find(['?', '#']).map_or(s.clone(), |i| s[..i].to_string())
 }
 
@@ -297,7 +310,7 @@ mod tests {
         assert_eq!(q("/p#access_token=s3cret"), "/p#[redacted]");
         assert_eq!(q("/plain/path"), "/plain/path");
         // The cost of not guessing what is a url: prose with a question mark is cut too.
-        assert_eq!(q("what? really"), "what?[redacted] really");
+        assert_eq!(q("what? really"), "what?[redacted]");
     }
 
     #[test]
@@ -315,6 +328,23 @@ mod tests {
         }
         let json = format!("v={}", enc(r#"{"a":"x https://u:pw@h/p","b":"//v:pw@h"}"#));
         assert!(!Value::Object(redact_query(&json)).to_string().contains("pw"));
+    }
+
+    #[test]
+    fn a_decoded_value_is_cut_at_its_query_whatever_follows() {
+        // Percent-decoding puts spaces back, so a whitespace-bounded cut would stop early.
+        let q = |v: &str| Value::Object(redact_query(&format!("v={}", enc(v))))["v"].clone();
+        assert_eq!(q("/cb?name=John Smith&token=s3cret"), "/cb?[redacted]");
+        assert!(!q("myapp://u p:pw@h/x").to_string().contains("pw"));
+    }
+
+    #[test]
+    fn the_tail_after_an_ambiguous_authority_goes_too() {
+        let v = "https://h?email=a@b.c&next=/x&token=s3cret";
+        assert!(!scrub_text(&format!("GET {v} x")).contains("s3cret"));
+        assert!(!scrub_url_strict(&v.replace("https", "myapp")).contains("s3cret"));
+        let q = Value::Object(redact_query(&format!("v={}", enc(&v.replace("https", "myapp"))))).to_string();
+        assert!(!q.contains("s3cret"), "{q}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 
 /// The most one poll reads, so a `--from-start` backfill of a large file goes out in
@@ -99,14 +99,26 @@ impl Tailer {
     fn open_current(&mut self) -> io::Result<()> {
         let f = File::open(&self.path)?;
         let meta = f.metadata()?;
+        let mut resumed = false;
         let start = match self.saved.take() {
-            Some((inode, offset)) if inode == meta.ino() && offset <= meta.len() => offset,
+            Some((inode, offset)) if inode == meta.ino() && offset <= meta.len() => {
+                resumed = true;
+                offset
+            }
             // The saved file was rotated away while we were stopped: this one is new.
             Some(_) => 0,
             None if self.opened_once || self.from_start => 0,
             None => meta.len(),
         };
-        self.attach(f, start)
+        // Resuming where the previous run stopped inside a line too long to keep: the byte
+        // before the offset is not a newline, so the rest of that line is skipped too.
+        let mid_line = resumed && start > 0 && {
+            let mut b = [0u8; 1];
+            f.read_exact_at(&mut b, start - 1).is_ok() && b[0] != b'\n'
+        };
+        self.attach(f, start)?;
+        self.skipping = mid_line;
+        Ok(())
     }
 
     fn attach(&mut self, mut f: File, start: u64) -> io::Result<()> {
@@ -302,6 +314,25 @@ pub(crate) mod tests {
         assert_eq!(t.poll().unwrap(), ["ok"]);
         // What was thrown away counts as read, so a restart does not read it again.
         assert_eq!(t.position().1, fs::metadata(&log).unwrap().len());
+    }
+
+    #[test]
+    fn resuming_inside_an_overlong_line_skips_the_rest_of_it() {
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        append(&log, "");
+        let mut t = Tailer::open(log.clone(), None, false);
+        append(&log, &"x".repeat(MAX_LINE * 2));
+        for _ in 0..10 {
+            assert!(t.poll().unwrap().is_empty());
+        }
+        let saved = t.position();
+        assert!(saved.1 > 0, "the dropped bytes count as read");
+        drop(t);
+        append(&log, "-rest-of-the-long-line\nok\n");
+        let mut t = Tailer::open(log, Some(saved), false);
+        let got: Vec<String> = (0..10).flat_map(|_| t.poll().unwrap()).collect();
+        assert_eq!(got, ["ok"]);
     }
 
     #[test]
