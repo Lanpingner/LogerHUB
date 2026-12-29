@@ -7,7 +7,17 @@ use std::path::PathBuf;
 
 /// The most one poll reads, so a `--from-start` backfill of a large file goes out in
 /// steps rather than in one allocation.
+#[cfg(not(test))]
 const MAX_READ: u64 = 4 * 1024 * 1024;
+#[cfg(test)]
+const MAX_READ: u64 = 64;
+
+/// The longest line kept. Past it the bytes are thrown away up to the next newline, so a
+/// file that never writes one cannot take all the memory.
+#[cfg(not(test))]
+pub const MAX_LINE: usize = 1024 * 1024;
+#[cfg(test)]
+pub const MAX_LINE: usize = 128;
 
 pub struct Tailer {
     path: PathBuf,
@@ -16,6 +26,8 @@ pub struct Tailer {
     /// Bytes read from the open file, the held partial line included.
     offset: u64,
     partial: Vec<u8>,
+    /// Inside a line longer than `MAX_LINE`: drop bytes until the next newline.
+    skipping: bool,
     saved: Option<(u64, u64)>,
     from_start: bool,
     /// Whether the first open has been tried. Any file opened after that is new, and read
@@ -28,7 +40,8 @@ impl Tailer {
     /// not whenever the first poll happens to run. A file that is not there yet is opened
     /// by a later poll, from the top: it did not exist when we started, so all of it is new.
     pub fn open(path: PathBuf, saved: Option<(u64, u64)>, from_start: bool) -> Tailer {
-        let mut t = Tailer { path, file: None, inode: 0, offset: 0, partial: Vec::new(), saved, from_start, opened_once: false };
+        let mut t =
+            Tailer { path, file: None, inode: 0, offset: 0, partial: Vec::new(), skipping: false, saved, from_start, opened_once: false };
         if t.open_current().is_err() {
             t.opened_once = true;
         }
@@ -37,31 +50,40 @@ impl Tailer {
 
     /// Complete lines appended since the last poll, newline (and `\r`) stripped. A last
     /// line with no newline yet is held until it gets one.
+    ///
+    /// Once lines have been read, nothing after that turns them into an error: a rotation
+    /// that cannot be followed yet is retried on the next poll, and the lines go out.
     pub fn poll(&mut self) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
         if self.file.is_none() {
             self.open_current()?;
         }
-        self.read_available(&mut lines)?;
+        // A full read means there may be more: finish this file before looking for another.
+        if self.read_available(&mut lines)? == MAX_READ {
+            return Ok(lines);
+        }
 
         match std::fs::metadata(&self.path) {
-            // Renamed away and replaced: the old file is drained (above), so switch.
+            // Renamed away and replaced, and the old file read to its end: switch. The
+            // replacement is opened before the old handle is let go, so a replacement that
+            // cannot be opened yet leaves everything as it was for the next poll.
             Ok(m) if m.ino() != self.inode => {
-                if !self.partial.is_empty() {
+                let Ok(next) = File::open(&self.path) else { return Ok(lines) };
+                if !self.partial.is_empty() && !self.skipping {
                     lines.push(lossy(&std::mem::take(&mut self.partial)));
                 }
-                self.file = None;
-                self.open_current()?;
-                self.read_available(&mut lines)?;
+                self.attach(next, 0)?;
+                let _ = self.read_available(&mut lines);
             }
             // Same file, shorter than what was read: copytruncate.
             Ok(m) if m.len() < self.offset => {
                 self.partial.clear();
+                self.skipping = false;
                 self.offset = 0;
                 if let Some(f) = self.file.as_mut() {
                     f.seek(SeekFrom::Start(0))?;
                 }
-                self.read_available(&mut lines)?;
+                let _ = self.read_available(&mut lines);
             }
             // Unchanged, or the name is missing mid-rotation: keep the handle we have.
             _ => {}
@@ -75,7 +97,7 @@ impl Tailer {
     }
 
     fn open_current(&mut self) -> io::Result<()> {
-        let mut f = File::open(&self.path)?;
+        let f = File::open(&self.path)?;
         let meta = f.metadata()?;
         let start = match self.saved.take() {
             Some((inode, offset)) if inode == meta.ino() && offset <= meta.len() => offset,
@@ -84,29 +106,50 @@ impl Tailer {
             None if self.opened_once || self.from_start => 0,
             None => meta.len(),
         };
+        self.attach(f, start)
+    }
+
+    fn attach(&mut self, mut f: File, start: u64) -> io::Result<()> {
+        let inode = f.metadata()?.ino();
         f.seek(SeekFrom::Start(start))?;
         self.file = Some(f);
-        self.inode = meta.ino();
+        self.inode = inode;
         self.offset = start;
         self.partial.clear();
+        self.skipping = false;
         self.opened_once = true;
         Ok(())
     }
 
-    fn read_available(&mut self, lines: &mut Vec<String>) -> io::Result<()> {
-        let Some(f) = self.file.as_mut() else { return Ok(()) };
+    /// Reads up to `MAX_READ` and returns how many bytes that was.
+    fn read_available(&mut self, lines: &mut Vec<String>) -> io::Result<u64> {
+        let Some(f) = self.file.as_mut() else { return Ok(0) };
         let mut buf = Vec::new();
         f.take(MAX_READ).read_to_end(&mut buf)?;
-        self.offset += buf.len() as u64;
-        self.partial.extend_from_slice(&buf);
-        if let Some(last_nl) = self.partial.iter().rposition(|&b| b == b'\n') {
-            let rest = self.partial.split_off(last_nl + 1);
-            for raw in self.partial.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                lines.push(lossy(raw));
+        let n = buf.len() as u64;
+        self.offset += n;
+        let mut rest = &buf[..];
+        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+            let (line, after) = rest.split_at(nl);
+            if self.skipping {
+                self.skipping = false;
+            } else {
+                self.partial.extend_from_slice(line);
+                if !self.partial.is_empty() {
+                    lines.push(lossy(&std::mem::take(&mut self.partial)));
+                }
             }
-            self.partial = rest;
+            rest = &after[1..];
         }
-        Ok(())
+        if !self.skipping {
+            self.partial.extend_from_slice(rest);
+            if self.partial.len() > MAX_LINE {
+                // Thrown away, and counted as read: position() moves past it.
+                self.partial.clear();
+                self.skipping = true;
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -223,6 +266,58 @@ pub(crate) mod tests {
         append(&log, "rotated in\n");
         let mut t = Tailer::open(log, Some((u64::MAX, 5)), false);
         assert_eq!(t.poll().unwrap(), ["rotated in"]);
+    }
+
+    #[test]
+    fn a_rotated_file_bigger_than_one_read_is_drained_before_the_switch() {
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        append(&log, "");
+        let mut t = Tailer::open(log.clone(), None, false);
+        let old: Vec<String> = (0..20).map(|n| format!("old-{n:02}")).collect();
+        append(&log, &(old.join("\n") + "\n"));
+        fs::rename(&log, dir.join("access.log.1")).unwrap();
+        append(&log, "new\n");
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            got.extend(t.poll().unwrap());
+        }
+        let mut want = old.clone();
+        want.push("new".into());
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_line_with_no_newline_cannot_grow_without_bound() {
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        append(&log, "");
+        let mut t = Tailer::open(log.clone(), None, false);
+        for _ in 0..10 {
+            append(&log, &"x".repeat(50));
+            assert!(t.poll().unwrap().is_empty());
+            assert!(t.partial.len() <= MAX_LINE, "{}", t.partial.len());
+        }
+        append(&log, "tail-of-long\nok\n");
+        assert_eq!(t.poll().unwrap(), ["ok"]);
+        // What was thrown away counts as read, so a restart does not read it again.
+        assert_eq!(t.position().1, fs::metadata(&log).unwrap().len());
+    }
+
+    #[test]
+    fn a_replacement_that_cannot_be_opened_keeps_the_lines_already_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        append(&log, "");
+        let mut t = Tailer::open(log.clone(), None, false);
+        append(&log, "before\n");
+        fs::rename(&log, dir.join("access.log.1")).unwrap();
+        append(&log, "new\n");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(t.poll().unwrap(), ["before"]);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(t.poll().unwrap(), ["new"]);
     }
 
     #[test]
