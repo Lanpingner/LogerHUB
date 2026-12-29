@@ -74,6 +74,11 @@ export interface LogRow {
   banAction?: string
   /** A ban fail2ban restored after a restart, or one `ban sync` found already in force. */
   banRestored?: boolean
+  /** The visitor's (or banned address's) location, from the gateway's lookup. `loc` is the
+   *  map's rounded `"lat,lon"` key. */
+  country?: string
+  city?: string
+  loc?: string
   msg: string
   payload: Record<string, unknown> | null
 }

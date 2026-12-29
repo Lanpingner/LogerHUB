@@ -1,4 +1,4 @@
-import { compile, parse } from '@logguber/shared'
+import { compile, locKey, parse } from '@logguber/shared'
 import { keys, settings, totals, usage } from './store'
 
 const LOKI = (process.env.LOKI_URL ?? 'http://localhost:3100').replace(/\/$/, '')
@@ -73,6 +73,11 @@ export interface LogRow {
   jail?: string
   banAction?: string
   banRestored?: boolean
+  /** The visitor's (or banned address's) location, from the gateway's lookup. `loc` is the
+   *  map's rounded `"lat,lon"` key. */
+  country?: string
+  city?: string
+  loc?: string
   msg: string
   payload: Record<string, unknown> | null
 }
@@ -105,6 +110,7 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
   const ws = (payload?.ws ?? {}) as Record<string, unknown>
   const proxy = (payload?.proxy ?? {}) as Record<string, unknown>
   const ban = (payload?.ban ?? {}) as Record<string, unknown>
+  const geo = (payload?.geo ?? {}) as Record<string, unknown>
   const dims = (payload?.dims ?? {}) as Record<string, string>
   const pick = (key: string) => meta[key] ?? dims[key]
   return {
@@ -153,6 +159,9 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     jail: meta.jail ?? (ban.jail as string | undefined),
     banAction: meta.action ?? (ban.action as string | undefined),
     banRestored: typeof ban.restored === 'boolean' ? ban.restored : undefined,
+    country: meta.country ?? (typeof geo.country === 'string' ? geo.country : undefined),
+    city: meta.city ?? (typeof geo.city === 'string' ? geo.city : undefined),
+    loc: meta.loc ?? (typeof geo.lat === 'number' && typeof geo.lon === 'number' ? locKey(geo.lat, geo.lon) : undefined),
     company: pick('company_id'),
     user: pick('user_id'),
     apiKey: pick('api_key_id'),

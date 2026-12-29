@@ -53,7 +53,9 @@ limits_config:
   # Query-side caps, so one careless console query cannot take Loki down.
   max_entries_limit_per_query: 10000
   max_query_length: 721h
-  max_query_series: 1000
+  # Raised from 1000: the Edge page groups by visitor address, and during a large attack
+  # that is exactly when the count passes 1000. Costs some Loki memory per query.
+  max_query_series: 10000
 
   # Must stay in step with the client spool's maxAge (7 days). A longer outage
   # than this replays into rejection, which would silently waste the spool.
