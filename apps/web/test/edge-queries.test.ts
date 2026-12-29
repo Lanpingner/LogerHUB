@@ -133,8 +133,12 @@ describe('edgeOverview', () => {
     const range = urls.map((u) => new URL(u)).filter((u) => u.pathname.endsWith('/query_range') && isPerIp1m(u.searchParams.get('query') ?? ''))
     expect(range).toHaveLength(1)
     expect(range[0].searchParams.get('step')).toBe('60')
-    expect(Number(range[0].searchParams.get('end'))).toBe(sec(NOW))
-    expect(Number(range[0].searchParams.get('start'))).toBe(sec(NOW - 15 * 60_000))
+    // Nanoseconds, as Loki reads a whole number and as the rest of the console sends: a
+    // whole number of seconds would be read as nanoseconds and ask about 1970.
+    expect(range[0].searchParams.get('end')).toBe(String(NOW * 1e6))
+    expect(range[0].searchParams.get('start')).toBe(String((NOW - 15 * 60_000) * 1e6))
+    const inst = urls.map((u) => new URL(u)).find((u) => u.pathname.endsWith('/query') && isCountries(u.searchParams.get('query') ?? ''))!
+    expect(inst.searchParams.get('time')).toBe(String(NOW * 1e6))
   })
 
   test('ranges over 24 h cap the attack window but not the map', async () => {
@@ -144,7 +148,7 @@ describe('edgeOverview', () => {
     const decoded = urls.map((u) => decodeURIComponent(u))
     expect(decoded.some((u) => u.includes('[10080m]'))).toBe(true)
     const signal = urls.map((u) => new URL(u)).find((u) => isPerIp1m(u.searchParams.get('query') ?? ''))!
-    expect(Number(signal.searchParams.get('start'))).toBe(sec(NOW - 1440 * 60_000))
+    expect(signal.searchParams.get('start')).toBe(String((NOW - 1440 * 60_000) * 1e6))
   })
 
   test('a refused query marks its section partial and the rest still comes back', async () => {

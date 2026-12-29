@@ -98,9 +98,12 @@ async function loki<T>(path: string, params: Record<string, string>): Promise<T>
   if (body.status && body.status !== 'success') throw new Error('Loki answered ' + body.status)
   return (body.data?.result ?? []) as T
 }
-const instant = (query: string, nowMs: number) => loki<Vector>('/loki/api/v1/query', { query, time: String(nowMs / 1000) })
+// Times go to Loki in nanoseconds, as the rest of the console sends them: Loki reads a
+// whole number as nanoseconds, so whole seconds would ask about 1970.
+const ns = (ms: number) => String(ms * 1e6)
+const instant = (query: string, nowMs: number) => loki<Vector>('/loki/api/v1/query', { query, time: ns(nowMs) })
 const range = (query: string, startMs: number, endMs: number) =>
-  loki<Matrix>('/loki/api/v1/query_range', { query, start: String(startMs / 1000), end: String(endMs / 1000), step: '60' })
+  loki<Matrix>('/loki/api/v1/query_range', { query, start: ns(startMs), end: ns(endMs), step: '60' })
 
 const toSeries = (m: Matrix): Series[] =>
   m.map((s) => ({ labels: s.metric, points: s.values.map(([t, v]) => [Math.round(Number(t) * 1000), Number(v)] as [number, number]) }))
