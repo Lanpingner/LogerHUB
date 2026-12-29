@@ -61,6 +61,11 @@ export const METADATA_FROM_META = {
   // which finds the ones that happened to be logged loudly. A worker that logs its outcome
   // at info level, as most do, is invisible to the second and obvious to the first.
   task: ['ok', 'status', 'result', 'duration_ms'],
+  // From the edge agent. `method`, `path`, `status` and `duration_ms` repeat the request
+  // names so `status:>=500` and `duration:>1000` reach proxy lines with no new terms. `ua`,
+  // `referer` and `query` stay in the line: free text, unbounded, no use as a filter.
+  proxy: ['server', 'method', 'path', 'status', 'duration_ms', 'upstream', 'ip'],
+  ban: ['action', 'jail', 'ip'],
 } as const
 
 /**

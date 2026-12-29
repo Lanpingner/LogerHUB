@@ -62,6 +62,17 @@ export interface LogRow {
   messagesIn?: number
   messagesOut?: number
   bytes?: number
+  /** Edge fields — see the same names in `types.ts`. */
+  ip?: string
+  proxyServer?: string
+  upstream?: string
+  upstreamMs?: number
+  host?: string
+  ua?: string
+  referer?: string
+  jail?: string
+  banAction?: string
+  banRestored?: boolean
   msg: string
   payload: Record<string, unknown> | null
 }
@@ -92,6 +103,8 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
   const http = (payload?.http ?? {}) as Record<string, unknown>
   const mcp = (payload?.mcp ?? {}) as Record<string, unknown>
   const ws = (payload?.ws ?? {}) as Record<string, unknown>
+  const proxy = (payload?.proxy ?? {}) as Record<string, unknown>
+  const ban = (payload?.ban ?? {}) as Record<string, unknown>
   const dims = (payload?.dims ?? {}) as Record<string, string>
   const pick = (key: string) => meta[key] ?? dims[key]
   return {
@@ -104,12 +117,12 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     application: stream.service ?? 'unknown',
     service: meta.service ?? stream.service ?? 'unknown',
     env: stream.env ?? '',
-    method: meta.method ?? (http.method as string | undefined),
+    method: meta.method ?? (http.method as string | undefined) ?? (proxy.method as string | undefined),
     // `ws.path` last so a socket's path reads in the same column as a request's.
-    path: (http.path as string | undefined) ?? meta.path ?? (ws.path as string | undefined),
+    path: (http.path as string | undefined) ?? meta.path ?? (ws.path as string | undefined) ?? (proxy.path as string | undefined),
     route: meta.route ?? (http.route as string | undefined),
-    status: num(meta.status ?? http.status),
-    duration: num(meta.duration_ms ?? http.duration_ms ?? mcp.duration_ms ?? ws.duration_ms),
+    status: num(meta.status ?? http.status ?? proxy.status),
+    duration: num(meta.duration_ms ?? http.duration_ms ?? mcp.duration_ms ?? ws.duration_ms ?? proxy.duration_ms),
     tool: meta.tool ?? (mcp.tool as string | undefined),
     mcpRole: meta.role ?? (mcp.role as string | undefined),
     mcpServer: mcp.server as string | undefined,
@@ -129,7 +142,17 @@ function toRow(stream: Record<string, string>, ns: string, line: string, meta: R
     messagesOut: num(ws.messages_out),
     // The frame's size on a ws message, or the response body's on a request: both are
     // "how many bytes did this line move", which is what the column means.
-    bytes: num(ws.bytes ?? (http.res as Record<string, unknown> | undefined)?.bytes),
+    bytes: num(ws.bytes ?? (http.res as Record<string, unknown> | undefined)?.bytes ?? proxy.bytes),
+    ip: meta.ip ?? ((proxy.ip ?? ban.ip) as string | undefined),
+    proxyServer: meta.server ?? (proxy.server as string | undefined),
+    upstream: meta.upstream ?? (proxy.upstream as string | undefined),
+    upstreamMs: num(proxy.upstream_ms),
+    host: proxy.host as string | undefined,
+    ua: proxy.ua as string | undefined,
+    referer: proxy.referer as string | undefined,
+    jail: meta.jail ?? (ban.jail as string | undefined),
+    banAction: meta.action ?? (ban.action as string | undefined),
+    banRestored: typeof ban.restored === 'boolean' ? ban.restored : undefined,
     company: pick('company_id'),
     user: pick('user_id'),
     apiKey: pick('api_key_id'),

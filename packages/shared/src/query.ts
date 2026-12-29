@@ -76,7 +76,7 @@ export const FIELDS = {
   ok: { kind: 'meta', label: 'ok', numeric: false, help: 'true or false: a declared outcome' },
   instance: { kind: 'meta', label: 'instance', numeric: false, help: 'Server instance' },
 
-  kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request, mcp or ws' },
+  kind: { kind: 'meta', label: 'kind', numeric: false, help: 'request, mcp, ws, proxy or ban' },
   tool: { kind: 'meta', label: 'tool', numeric: false, help: 'MCP tool name' },
   /** Shared by mcp and ws, and meaning the same thing in both: did this service
    *  serve the call, or make it. */
@@ -86,6 +86,13 @@ export const FIELDS = {
   connection: { kind: 'meta', label: 'connection_id', numeric: false, help: 'WebSocket connection id' },
   code: { kind: 'meta', label: 'code', numeric: true, help: 'WebSocket close code, supports >= and <' },
   direction: { kind: 'meta', label: 'direction', numeric: false, help: 'in (received) or out (sent)' },
+
+  /** The client address a reverse proxy saw, or the address fail2ban banned. Shared by
+   *  both kinds on purpose: `ip:<addr>` returns what one address did at the edge and every
+   *  ban it earned, which is the question a ban raises. */
+  ip: { kind: 'meta', label: 'ip', numeric: false, help: 'Client address at the proxy, or a banned address' },
+  jail: { kind: 'meta', label: 'jail', numeric: false, help: 'fail2ban jail' },
+  action: { kind: 'meta', label: 'action', numeric: false, help: 'fail2ban ban, unban or found' },
 } as const
 
 export type FieldName = keyof typeof FIELDS

@@ -58,6 +58,22 @@ export interface LogRow {
   messagesIn?: number
   messagesOut?: number
   bytes?: number
+  /** Edge fields, from the agent's `kind: 'proxy'` and `kind: 'ban'` lines. `ip` is shared:
+   *  the client address the proxy saw, or the address fail2ban acted on. `method`, `path`,
+   *  `status`, `duration` and `bytes` above are filled from a proxy line too. */
+  ip?: string
+  /** Which proxy wrote the line: `nginx` or `apache`. */
+  proxyServer?: string
+  upstream?: string
+  upstreamMs?: number
+  host?: string
+  ua?: string
+  referer?: string
+  jail?: string
+  /** `ban`, `unban` or `found`. */
+  banAction?: string
+  /** A ban fail2ban restored after a restart, or one `ban sync` found already in force. */
+  banRestored?: boolean
   msg: string
   payload: Record<string, unknown> | null
 }

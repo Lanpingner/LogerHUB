@@ -23,11 +23,11 @@ function mcpCandidate(over: Partial<Candidate> = {}): Candidate {
 const q = (s: string) => parse(s).query
 
 describe('the kinds a log entry may declare', () => {
-  test('are exactly request, mcp and ws', () => {
+  test('are exactly request, mcp, ws, proxy and ban', () => {
     // A closed set on purpose: the client's union, the gateway's validation and the
     // console's renderers all derive from it, so this pin is what makes adding a kind a
     // deliberate act rather than something that half-lands.
-    expect([...KINDS]).toEqual(['request', 'mcp', 'ws'])
+    expect([...KINDS]).toEqual(['request', 'mcp', 'ws', 'proxy', 'ban'])
   })
 
   test('every kind names the meta section its structured fields live under', () => {
@@ -39,7 +39,7 @@ describe('the kinds a log entry may declare', () => {
     // kind. `task` is one: a worker's lines declare no kind, and only its finish line says
     // how the job ended — inventing a kind to carry that would make every line of a job
     // claim one.
-    expect([...META_SECTIONS].sort()).toEqual(['http', 'mcp', 'task', 'ws'])
+    expect([...META_SECTIONS].sort()).toEqual(['ban', 'http', 'mcp', 'proxy', 'task', 'ws'])
     expect(KINDS.map((k) => META_SECTION[k]).every((section) => META_SECTIONS.includes(section))).toBe(true)
   })
 })
@@ -95,7 +95,7 @@ describe('matching a live MCP row', () => {
 
 describe('autocomplete', () => {
   test('offers the known kinds', () => {
-    expect(suggest('kind:', 5, { services: [], envs: [] }).map((s) => s.label)).toEqual(['request', 'mcp', 'ws'])
+    expect(suggest('kind:', 5, { services: [], envs: [] }).map((s) => s.label)).toEqual(['request', 'mcp', 'ws', 'proxy', 'ban'])
   })
 })
 
@@ -201,5 +201,18 @@ describe('a declared outcome', () => {
 
   test('autocomplete offers both values', () => {
     expect(suggest('ok:', 3, { services: [], envs: [] }).map((s) => s.label)).toEqual(['true', 'false'])
+  })
+})
+
+describe('edge fields', () => {
+  const q = (s: string) => parse(s).query
+  test.each([
+    ['ip:203.0.113.7', '| ip = "203.0.113.7"'],
+    ['jail:sshd', '| jail = "sshd"'],
+    ['action:ban', '| action = "ban"'],
+    ['kind:proxy', '| kind = "proxy"'],
+  ])('%s compiles to a metadata filter', (text, logql) => {
+    expect(parse(text).issues).toEqual([])
+    expect(compile(q(text)).logql).toContain(logql)
   })
 })

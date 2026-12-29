@@ -5,7 +5,7 @@ export type Level = (typeof LEVELS)[number]
 /** The structured entry kinds. A closed set: the client's union, the gateway's
  *  validation and the console's renderers are all derived from it, so none of
  *  them can drift from the others. Anything else an entry claims is dropped. */
-export const KINDS = ['request', 'mcp', 'ws'] as const
+export const KINDS = ['request', 'mcp', 'ws', 'proxy', 'ban'] as const
 
 export type Kind = (typeof KINDS)[number]
 
@@ -18,7 +18,16 @@ export type Kind = (typeof KINDS)[number]
  * query language's field reader both derive from it, and before it existed each of them
  * carried its own hard-coded pair of section names to forget to update.
  */
-export const META_SECTION: Record<Kind, string> = { request: 'http', mcp: 'mcp', ws: 'ws' }
+export const META_SECTION: Record<Kind, string> = {
+  request: 'http',
+  mcp: 'mcp',
+  ws: 'ws',
+  // Written by the edge agent, never by an application: a reverse proxy's access line, and
+  // a fail2ban ban, unban or attempt. Their own kinds so a proxy line in front of a service
+  // that also logs its requests is never counted as a second request.
+  proxy: 'proxy',
+  ban: 'ban',
+}
 
 /**
  * Sections that hold structured fields without being a kind of their own.

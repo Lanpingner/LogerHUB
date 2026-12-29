@@ -19,7 +19,7 @@ from logerhub.protocol import (
 
 def test_levels_and_kinds_are_the_wire_sets():
     assert LEVELS == ("debug", "info", "warn", "error", "fatal")
-    assert KINDS == ("request", "mcp", "ws")
+    assert KINDS == ("request", "mcp", "ws", "proxy", "ban")
 
 
 def test_python_level_names_map_to_wire_names():

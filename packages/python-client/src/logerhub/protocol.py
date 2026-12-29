@@ -17,7 +17,7 @@ from typing import Any
 LEVELS: tuple[str, ...] = ("debug", "info", "warn", "error", "fatal")
 
 # A closed set. The gateway drops a `kind` it does not recognise, keeping the line.
-KINDS: tuple[str, ...] = ("request", "mcp", "ws")
+KINDS: tuple[str, ...] = ("request", "mcp", "ws", "proxy", "ban")
 
 # What the gateway advertises in its `hello` frame if it says nothing else. A real `hello`
 # overrides these; they are the floor to work from before one arrives.
