@@ -21,6 +21,8 @@ use crate::wire::SpoolLine;
 const POLL: Duration = Duration::from_millis(250);
 /// A datagram is one line; nginx's own limit for one is well under this.
 const MAX_DATAGRAM: usize = 64 * 1024;
+/// The longest line `pipe` keeps; the rest of a longer one is dropped up to its newline.
+pub const MAX_PIPE_LINE: usize = 1024 * 1024;
 
 /// One state file shared by every file source, saved by whichever moved.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -30,11 +32,12 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 struct Complaints {
     name: String,
     last: Option<Instant>,
+    dropped_reported: u64,
 }
 
 impl Complaints {
     fn new(name: &str) -> Self {
-        Complaints { name: name.to_string(), last: None }
+        Complaints { name: name.to_string(), last: None, dropped_reported: 0 }
     }
     fn report(&mut self, what: &str, e: &dyn std::fmt::Display) {
         if self.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
@@ -56,9 +59,19 @@ impl Writer {
         Ok(Writer { spool: SpoolWriter::new(&cfg.spool)?, src, env: cfg.env.clone(), ctx })
     }
 
-    fn line(&mut self, raw: &str) {
+    /// Parses and buffers one line, flushing whenever the writer is due — per line, so a
+    /// burst bigger than the writer may hold reaches disk instead of overflowing it.
+    fn line(&mut self, raw: &str, complaints: &mut Complaints) {
         if let Some(entry) = parse_line(self.src.kind, self.src.format, raw, &self.ctx) {
             self.spool.push(SpoolLine { service: self.src.service.clone(), env: self.env.clone(), entry });
+        }
+        if let Err(e) = self.spool.flush_if_due() {
+            complaints.report("cannot write the spool", &e);
+        }
+        if self.spool.dropped() > complaints.dropped_reported {
+            let dropped = self.spool.dropped();
+            complaints.dropped_reported = dropped;
+            complaints.report("lines dropped while the spool could not be written", &dropped);
         }
     }
 }
@@ -96,7 +109,7 @@ fn run_file(path: &Path, state_path: &Path, w: &mut Writer, from_start: bool, st
     loop {
         let stopping = stop.load(Ordering::Relaxed);
         match tailer.poll() {
-            Ok(lines) => lines.iter().for_each(|l| w.line(l)),
+            Ok(lines) => lines.iter().for_each(|l| w.line(l, &mut complaints)),
             Err(e) => complaints.report(&format!("cannot read {}", path.display()), &e),
         }
         let flushed = if stopping { w.spool.flush() } else { w.spool.flush_if_due() };
@@ -167,7 +180,7 @@ fn run_syslog(socket: &Path, w: &mut Writer, stop: &AtomicBool) {
             match s.recv(&mut buf) {
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]);
-                    w.line(strip_syslog(text.trim_end_matches(['\n', '\r'])));
+                    w.line(strip_syslog(text.trim_end_matches(['\n', '\r'])), &mut complaints);
                 }
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
                 Err(e) => complaints.report("cannot receive", &e),
@@ -181,32 +194,98 @@ fn run_syslog(socket: &Path, w: &mut Writer, stop: &AtomicBool) {
 
 /// `logerhub-agent pipe`: one source, its lines on stdin, until stdin closes. Lines are
 /// read on their own thread so the one-second flush still happens while Apache is quiet.
+/// Bytes, not text: one line that is not UTF-8 is decoded lossily rather than ending the
+/// pipe, and one with no newline is bounded.
 pub fn run_pipe(cfg: &SinkConfig, source: &str, input: impl BufRead + Send + 'static) -> io::Result<()> {
     let src = cfg
         .source(source)
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source named \"{source}\" in the config")))?;
     let mut w = Writer::new(cfg, src, ParseCtx { local_offset: local_offset(), attempts: false })?;
-    let (tx, rx) = mpsc::sync_channel::<String>(1024);
-    std::thread::spawn(move || {
-        for line in input.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                return;
+    let mut complaints = Complaints::new(source);
+    let (tx, rx) = mpsc::sync_channel::<io::Result<String>>(1024);
+    let reader = std::thread::spawn(move || {
+        let mut input = input;
+        loop {
+            match read_line_bounded(&mut input, MAX_PIPE_LINE) {
+                Ok(Some(Some(line))) => {
+                    if tx.send(Ok(line)).is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(None)) => {} // too long: dropped
+                Ok(None) => return,  // end of input
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
             }
         }
     });
+    let mut failed = None;
     loop {
         match rx.recv_timeout(POLL) {
-            Ok(line) => w.line(&line),
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Ok(line)) => w.line(&line, &mut complaints),
+            Ok(Err(e)) => {
+                failed = Some(e);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if let Err(e) = w.spool.flush_if_due() {
+                    complaints.report("cannot write the spool", &e);
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if let Err(e) = w.spool.flush_if_due() {
-            eprintln!("logerhub-agent pipe: cannot write the spool: {e}");
+    }
+    let _ = reader.join();
+    w.spool.flush()?;
+    failed.map_or(Ok(()), Err)
+}
+
+/// One line of at most `max` bytes, newline and `\r` stripped, decoded lossily.
+/// `Ok(None)` at end of input; `Ok(Some(None))` for a line that was too long, consumed to
+/// its newline and dropped.
+fn read_line_bounded(input: &mut impl BufRead, max: usize) -> io::Result<Option<Option<String>>> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut any = false;
+    loop {
+        let buf = match input.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (&buf[..i], Some(i + 1)),
+            None => (buf, None),
+        };
+        if !too_long {
+            if line.len() + chunk.len() > max {
+                too_long = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        let used = done.unwrap_or(buf.len());
+        input.consume(used);
+        if done.is_some() {
+            break;
         }
     }
-    w.spool.flush()?;
-    Ok(())
+    if too_long {
+        return Ok(Some(None));
+    }
+    let line = line.strip_suffix(b"\r").unwrap_or(&line);
+    Ok(Some(Some(String::from_utf8_lossy(line).into_owned())))
 }
 
 /// The host's UTC offset. Read before any thread starts: `time` refuses to read it once a
@@ -338,6 +417,55 @@ mod tests {
         }
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].service, "edge-sys");
+    }
+
+    #[test]
+    fn pipe_keeps_going_past_a_line_that_is_not_utf8() {
+        let dir = tempdir();
+        let c = cfg(&dir, vec![source("apache", Input::Pipe)]);
+        let mut input = format!("{LINE}\n").into_bytes();
+        input.extend_from_slice(b"\xff\xfe broken\n");
+        input.extend_from_slice(format!("{LINE}\n").as_bytes());
+        run_pipe(&c, "apache", io::Cursor::new(input)).unwrap();
+        assert_eq!(spooled(&c.spool).len(), 3);
+    }
+
+    #[test]
+    fn pipe_bounds_a_line_with_no_newline() {
+        let dir = tempdir();
+        let c = cfg(&dir, vec![source("apache", Input::Pipe)]);
+        let input = format!("{}\n{LINE}\n", "x".repeat(MAX_PIPE_LINE * 3));
+        run_pipe(&c, "apache", io::Cursor::new(input)).unwrap();
+        let got = spooled(&c.spool);
+        assert_eq!(got.len(), 1, "the overlong line is dropped, the next one kept");
+        assert_eq!(got[0].entry.kind.as_deref(), Some("proxy"));
+    }
+
+    #[test]
+    fn one_big_poll_is_flushed_as_it_goes_not_dropped() {
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        std::fs::write(&log, "").unwrap();
+        let c = Arc::new(cfg(&dir, vec![source("file", Input::File { path: log.clone() })]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = spawn_source(c.sources[0].clone(), c.clone(), ParseCtx::default(), false, stop.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        // More lines than the writer may hold at once, appended in one go.
+        let n = spool::FLUSH_LINES * spool::BUFFER_FACTOR + 500;
+        std::fs::write(&log, format!("{LINE}\n").repeat(n)).unwrap();
+        let got = {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                let got = spooled(&c.spool).len();
+                if got >= n || Instant::now() > until {
+                    break got;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert_eq!(got, n);
     }
 
     #[test]

@@ -7,17 +7,11 @@ use std::path::PathBuf;
 
 /// The most one poll reads, so a `--from-start` backfill of a large file goes out in
 /// steps rather than in one allocation.
-#[cfg(not(test))]
 const MAX_READ: u64 = 4 * 1024 * 1024;
-#[cfg(test)]
-const MAX_READ: u64 = 64;
 
 /// The longest line kept. Past it the bytes are thrown away up to the next newline, so a
 /// file that never writes one cannot take all the memory.
-#[cfg(not(test))]
 pub const MAX_LINE: usize = 1024 * 1024;
-#[cfg(test)]
-pub const MAX_LINE: usize = 128;
 
 pub struct Tailer {
     path: PathBuf,
@@ -30,6 +24,8 @@ pub struct Tailer {
     skipping: bool,
     saved: Option<(u64, u64)>,
     from_start: bool,
+    max_read: u64,
+    max_line: usize,
     /// Whether the first open has been tried. Any file opened after that is new, and read
     /// from the top whatever `from_start` says.
     opened_once: bool,
@@ -41,11 +37,31 @@ impl Tailer {
     /// by a later poll, from the top: it did not exist when we started, so all of it is new.
     pub fn open(path: PathBuf, saved: Option<(u64, u64)>, from_start: bool) -> Tailer {
         let mut t =
-            Tailer { path, file: None, inode: 0, offset: 0, partial: Vec::new(), skipping: false, saved, from_start, opened_once: false };
+            Tailer {
+            path,
+            file: None,
+            inode: 0,
+            offset: 0,
+            partial: Vec::new(),
+            skipping: false,
+            saved,
+            from_start,
+            max_read: MAX_READ,
+            max_line: MAX_LINE,
+            opened_once: false,
+        };
         if t.open_current().is_err() {
             t.opened_once = true;
         }
         t
+    }
+
+    /// Small read and line limits, so the tests can cross them with small files.
+    #[cfg(test)]
+    pub(crate) fn limits(mut self, max_read: u64, max_line: usize) -> Self {
+        self.max_read = max_read;
+        self.max_line = max_line;
+        self
     }
 
     /// Complete lines appended since the last poll, newline (and `\r`) stripped. A last
@@ -59,7 +75,7 @@ impl Tailer {
             self.open_current()?;
         }
         // A full read means there may be more: finish this file before looking for another.
-        if self.read_available(&mut lines)? == MAX_READ {
+        if self.read_available(&mut lines)? == self.max_read {
             return Ok(lines);
         }
 
@@ -137,7 +153,7 @@ impl Tailer {
     fn read_available(&mut self, lines: &mut Vec<String>) -> io::Result<u64> {
         let Some(f) = self.file.as_mut() else { return Ok(0) };
         let mut buf = Vec::new();
-        f.take(MAX_READ).read_to_end(&mut buf)?;
+        f.take(self.max_read).read_to_end(&mut buf)?;
         let n = buf.len() as u64;
         self.offset += n;
         let mut rest = &buf[..];
@@ -155,7 +171,7 @@ impl Tailer {
         }
         if !self.skipping {
             self.partial.extend_from_slice(rest);
-            if self.partial.len() > MAX_LINE {
+            if self.partial.len() > self.max_line {
                 // Thrown away, and counted as read: position() moves past it.
                 self.partial.clear();
                 self.skipping = true;
@@ -195,7 +211,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "old\n");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         assert!(t.poll().unwrap().is_empty());
         append(&log, "new\n");
         assert_eq!(t.poll().unwrap(), ["new"]);
@@ -206,7 +222,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "one\ntwo\n");
-        let mut t = Tailer::open(log, None, true);
+        let mut t = Tailer::open(log, None, true).limits(64, 128);
         assert_eq!(t.poll().unwrap(), ["one", "two"]);
     }
 
@@ -215,7 +231,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         t.poll().unwrap();
         append(&log, "a\nb");
         assert_eq!(t.poll().unwrap(), ["a"]);
@@ -230,7 +246,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         t.poll().unwrap();
         append(&log, "before\n");
         fs::rename(&log, dir.join("access.log.1")).unwrap();
@@ -247,7 +263,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         append(&log, "aaaaaaaaaa\n");
         assert_eq!(t.poll().unwrap(), ["aaaaaaaaaa"]);
         OpenOptions::new().write(true).open(&log).unwrap().set_len(0).unwrap();
@@ -260,14 +276,14 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         t.poll().unwrap();
         append(&log, "one\n");
         assert_eq!(t.poll().unwrap(), ["one"]);
         let saved = t.position();
         drop(t);
         append(&log, "two\n");
-        let mut t = Tailer::open(log, Some(saved), false);
+        let mut t = Tailer::open(log, Some(saved), false).limits(64, 128);
         assert_eq!(t.poll().unwrap(), ["two"]);
     }
 
@@ -276,7 +292,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "rotated in\n");
-        let mut t = Tailer::open(log, Some((u64::MAX, 5)), false);
+        let mut t = Tailer::open(log, Some((u64::MAX, 5)), false).limits(64, 128);
         assert_eq!(t.poll().unwrap(), ["rotated in"]);
     }
 
@@ -285,7 +301,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         let old: Vec<String> = (0..20).map(|n| format!("old-{n:02}")).collect();
         append(&log, &(old.join("\n") + "\n"));
         fs::rename(&log, dir.join("access.log.1")).unwrap();
@@ -304,11 +320,11 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         for _ in 0..10 {
             append(&log, &"x".repeat(50));
             assert!(t.poll().unwrap().is_empty());
-            assert!(t.partial.len() <= MAX_LINE, "{}", t.partial.len());
+            assert!(t.partial.len() <= 128, "{}", t.partial.len());
         }
         append(&log, "tail-of-long\nok\n");
         assert_eq!(t.poll().unwrap(), ["ok"]);
@@ -321,8 +337,8 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
-        append(&log, &"x".repeat(MAX_LINE * 2));
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
+        append(&log, &"x".repeat(128 * 2));
         for _ in 0..10 {
             assert!(t.poll().unwrap().is_empty());
         }
@@ -330,7 +346,7 @@ pub(crate) mod tests {
         assert!(saved.1 > 0, "the dropped bytes count as read");
         drop(t);
         append(&log, "-rest-of-the-long-line\nok\n");
-        let mut t = Tailer::open(log, Some(saved), false);
+        let mut t = Tailer::open(log, Some(saved), false).limits(64, 128);
         let got: Vec<String> = (0..10).flat_map(|_| t.poll().unwrap()).collect();
         assert_eq!(got, ["ok"]);
     }
@@ -341,7 +357,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         let log = dir.join("access.log");
         append(&log, "");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         append(&log, "before\n");
         fs::rename(&log, dir.join("access.log.1")).unwrap();
         append(&log, "new\n");
@@ -355,7 +371,7 @@ pub(crate) mod tests {
     fn a_missing_file_is_an_error_until_it_appears() {
         let dir = tempdir();
         let log = dir.join("access.log");
-        let mut t = Tailer::open(log.clone(), None, false);
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
         assert_eq!(t.poll().unwrap_err().kind(), io::ErrorKind::NotFound);
         append(&log, "first\n");
         // A file that appears after startup is new, so it is read from the top.
