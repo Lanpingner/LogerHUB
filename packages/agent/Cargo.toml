@@ -21,6 +21,8 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 time = { version = "0.3", features = ["parsing", "formatting", "macros", "local-offset"] }
 unicode-normalization = "0.1"
 url = "2"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 
 [profile.release]

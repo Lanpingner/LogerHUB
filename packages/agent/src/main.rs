@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use logerhub_agent::config::{DEFAULT_SINK_CONFIG, SinkConfig};
-use logerhub_agent::{ban, sink};
+use logerhub_agent::config::{DEFAULT_SHIP_CONFIG, DEFAULT_SINK_CONFIG, ShipConfig, SinkConfig};
+use logerhub_agent::{ban, ship, sink};
 
 const USAGE: &str = "\
 usage:
@@ -56,6 +56,13 @@ fn main() -> ExitCode {
             let Some(source) = args.value("--source") else { return usage() };
             match SinkConfig::load(&args.config()) {
                 Ok(cfg) => sink::run_pipe(&cfg, &source, std::io::BufReader::new(std::io::stdin())).map_or_else(fail, |()| ExitCode::SUCCESS),
+                Err(e) => fail(e),
+            }
+        }
+        "ship" => {
+            let path: PathBuf = args.value("--config").unwrap_or_else(|| DEFAULT_SHIP_CONFIG.into()).into();
+            match ShipConfig::load(&path) {
+                Ok(cfg) => ship::run_ship(cfg).map_or_else(fail, |()| ExitCode::SUCCESS),
                 Err(e) => fail(e),
             }
         }

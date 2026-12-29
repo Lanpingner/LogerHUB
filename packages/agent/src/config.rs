@@ -183,3 +183,83 @@ attempts = true
         assert!(SinkConfig::parse(&format!("{BASE}[[source]]\n{one}[[source]]\n{one}")).unwrap_err().contains("\"n\""));
     }
 }
+
+/// `ship.toml`. The only file holding the API key; `0600`, owned by `logerhub-ship`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShipConfig {
+    pub url: String,
+    pub api_key: String,
+    pub spool: PathBuf,
+    /// Stamped on every entry as `dims.instance`. The host's name unless set.
+    pub instance: String,
+    pub max_bytes: u64,
+    pub max_age: std::time::Duration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShip {
+    url: String,
+    api_key: Option<String>,
+    spool: PathBuf,
+    instance: Option<String>,
+    max_bytes: Option<u64>,
+    max_age_days: Option<u64>,
+}
+
+pub const DEFAULT_SHIP_CONFIG: &str = "/etc/logerhub-agent/ship.toml";
+
+impl ShipConfig {
+    pub fn load(path: &Path) -> Result<ShipConfig, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::parse(&text, std::env::var("LOGERHUB_API_KEY").ok()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// `env_key` is `LOGERHUB_API_KEY`, which beats the file.
+    pub fn parse(text: &str, env_key: Option<String>) -> Result<ShipConfig, String> {
+        let raw: RawShip = toml::from_str(text).map_err(|e| e.to_string())?;
+        if !(raw.url.starts_with("ws://") || raw.url.starts_with("wss://")) {
+            return Err(format!("url must start with ws:// or wss://, not \"{}\"", raw.url));
+        }
+        let api_key = env_key.filter(|k| !k.is_empty()).or(raw.api_key).ok_or("no api_key, and LOGERHUB_API_KEY is not set")?;
+        let instance = raw.instance.filter(|i| !i.is_empty()).unwrap_or_else(hostname);
+        Ok(ShipConfig {
+            url: raw.url,
+            api_key,
+            spool: raw.spool,
+            instance,
+            max_bytes: raw.max_bytes.unwrap_or(256 * 1024 * 1024),
+            max_age: std::time::Duration::from_secs(raw.max_age_days.unwrap_or(7) * 86_400),
+        })
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod ship_tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_key_beats_the_file() {
+        let text = "url = \"wss://h/v1/stream\"\napi_key = \"lgb_file\"\nspool = \"/s\"\ninstance = \"web-01\"\n";
+        assert_eq!(ShipConfig::parse(text, Some("lgb_env".into())).unwrap().api_key, "lgb_env");
+        let c = ShipConfig::parse(text, None).unwrap();
+        assert_eq!((c.api_key.as_str(), c.instance.as_str(), c.max_bytes), ("lgb_file", "web-01", 268_435_456));
+        assert_eq!(c.max_age, std::time::Duration::from_secs(7 * 86_400));
+    }
+
+    #[test]
+    fn needs_a_key_and_a_websocket_url() {
+        assert!(ShipConfig::parse("url = \"wss://h\"\nspool = \"/s\"\n", None).unwrap_err().contains("api_key"));
+        assert!(ShipConfig::parse("url = \"https://h\"\napi_key = \"k\"\nspool = \"/s\"\n", None).is_err());
+    }
+
+    #[test]
+    fn the_instance_defaults_to_the_hostname() {
+        let c = ShipConfig::parse("url = \"ws://h\"\napi_key = \"k\"\nspool = \"/s\"\n", None).unwrap();
+        assert!(!c.instance.is_empty() && c.instance != "unknown");
+    }
+}
