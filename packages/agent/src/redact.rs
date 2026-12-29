@@ -4,6 +4,9 @@
 //! value cut back to scheme, host and path. `tests/ts_agreement.rs` holds the two lists to
 //! the TypeScript client's.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
@@ -17,6 +20,13 @@ pub const DEFAULT_REDACT_KEYS: &[&str] = &[
 pub const SECRET_SUBSTRINGS: &[&str] = &["password", "secret", "token", "credential", "apikey", "privatekey"];
 
 pub const REDACTED: &str = "[redacted]";
+/// What replaces a value that could not be redacted with confidence: never the raw value.
+pub const UNREDACTABLE: &str = "[unredactable]";
+
+/// How deep a value may nest, counting a JSON string re-read as one more level. Well under
+/// serde_json's own 128, leaving room for the spool line, entry, meta and query around it,
+/// so whatever this produces can always be read back.
+const MAX_DEPTH: usize = 32;
 
 /// Lower-cased, NFKC-folded, non-alphanumerics stripped, as both clients do: `API-KEY`,
 /// `api.key` and the fullwidth `ＡＰＩ_ＫＥＹ` all land on `apikey`.
@@ -60,7 +70,7 @@ pub fn redact_query(raw: &str) -> Map<String, Value> {
         let value = if secret {
             Value::String(REDACTED.to_string())
         } else {
-            walk(Value::String(scrub_url(&v).unwrap_or_else(|| v.into_owned())))
+            walk(Value::String(v.into_owned()), 0)
         };
         match out.get_mut(k.as_ref()) {
             None => {
@@ -79,19 +89,25 @@ pub fn redact_query(raw: &str) -> Map<String, Value> {
     out
 }
 
-/// `redactBody`'s walk: strings that parse as a JSON container are replaced by it and
-/// walked, secret keys at any depth become the marker.
-fn walk(v: Value) -> Value {
+/// `redactBody`'s walk: a string that parses as a JSON container is replaced by it and
+/// walked, secret keys at any depth become the marker, and every other string leaf gets
+/// the url scrub. Stricter than the TypeScript client in one way, deliberately: it scrubs
+/// urls inside JSON too, where the middleware scrubs only top-level values.
+fn walk(v: Value, depth: usize) -> Value {
+    if depth > MAX_DEPTH {
+        return Value::String(UNREDACTABLE.to_string());
+    }
     match v {
-        Value::String(s) => match parse_json_container(&s) {
-            Some(parsed) => walk(parsed),
-            None => Value::String(s),
+        Value::String(s) => match container(&s) {
+            Container::Parsed(parsed) => walk(parsed, depth + 1),
+            Container::Broken if names_a_secret(&s) => Value::String(UNREDACTABLE.to_string()),
+            Container::Broken | Container::NotJson => Value::String(scrub_url(&s).unwrap_or(s)),
         },
-        Value::Array(items) => Value::Array(items.into_iter().map(walk).collect()),
+        Value::Array(items) => Value::Array(items.into_iter().map(|i| walk(i, depth + 1)).collect()),
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, child)| {
-                    let child = if is_secret_key(&k) { Value::String(REDACTED.to_string()) } else { walk(child) };
+                    let child = if is_secret_key(&k) { Value::String(REDACTED.to_string()) } else { walk(child, depth + 1) };
                     (k, child)
                 })
                 .collect(),
@@ -100,14 +116,53 @@ fn walk(v: Value) -> Value {
     }
 }
 
-fn parse_json_container(s: &str) -> Option<Value> {
+enum Container {
+    NotJson,
+    Parsed(Value),
+    /// Starts like JSON and serde_json would not read it: a number out of range, a lone
+    /// surrogate, nesting past its limit. JavaScript reads some of these and redacts them,
+    /// so passing the text through would ship what the other client hides.
+    Broken,
+}
+
+fn container(s: &str) -> Container {
     let t = s.trim();
     if !t.starts_with('{') && !t.starts_with('[') {
-        return None;
+        return Container::NotJson;
     }
-    // serde_json's recursion limit (128) bounds a hostile, deeply nested value, so the walk
-    // above cannot be driven into a stack overflow through it.
-    serde_json::from_str(t).ok()
+    match serde_json::from_str(t) {
+        Ok(v) => Container::Parsed(v),
+        Err(_) => Container::Broken,
+    }
+}
+
+/// Whether text mentions anything a secret key would: a secret substring anywhere, or one
+/// of the exact key names in quotes. Used only to decide whether broken JSON may be kept,
+/// so it errs towards yes — `{nope` survives, `{"pwd":…` does not.
+fn names_a_secret(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    SECRET_SUBSTRINGS.iter().any(|s| lower.contains(s)) || DEFAULT_REDACT_KEYS.iter().any(|k| lower.contains(&format!("\"{k}\"")))
+}
+
+static QUERY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\?[^\s"']*"#).expect("query regex"));
+static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(://)[^/\s"'@]*@"#).expect("userinfo regex"));
+
+/// Free text with every query (`?` to the next space or quote) replaced by `?[redacted]`
+/// and every url's userinfo removed. For a line no parser understood: nothing in it can be
+/// redacted by key, so everything that might hold a credential goes.
+pub fn scrub_text(t: &str) -> String {
+    let t = USERINFO.replace_all(t, "$1");
+    QUERY_IN_TEXT.replace_all(&t, "?[redacted]").into_owned()
+}
+
+/// `scrub_url`, failing closed: a value it cannot parse — another scheme, a broken url —
+/// is still cut at its query or fragment and loses its userinfo.
+pub fn scrub_url_strict(raw: &str) -> String {
+    if let Some(s) = scrub_url(raw) {
+        return s;
+    }
+    let cut = raw.find(['?', '#']).map_or(raw, |i| &raw[..i]);
+    USERINFO.replace_all(cut, "$1").into_owned()
 }
 
 #[cfg(test)]
@@ -188,6 +243,70 @@ mod tests {
     #[test]
     fn a_value_that_only_looks_like_json_is_kept() {
         assert_eq!(Value::Object(redact_query("x=%7Bnope")), json!({ "x": "{nope" }));
+    }
+
+    fn enc(v: &str) -> String {
+        url::form_urlencoded::byte_serialize(v.as_bytes()).collect()
+    }
+
+    #[test]
+    fn a_url_inside_a_json_value_is_scrubbed_too() {
+        let q = format!("x={}", enc(r#"{"next":"https://u:pw@x.io/a?sig=1"}"#));
+        assert_eq!(Value::Object(redact_query(&q)), json!({ "x": { "next": "https://x.io/a" } }));
+    }
+
+    #[test]
+    fn json_serde_cannot_read_fails_closed_when_it_names_a_secret() {
+        // JSON.parse reads 1e999 as Infinity and the TypeScript client redacts the token;
+        // serde_json refuses it. Shipping the raw text would hand over exactly what the
+        // other client hides.
+        let q = format!("x={}", enc(r#"{"token":"s3cret","n":1e999}"#));
+        assert_eq!(Value::Object(redact_query(&q)), json!({ "x": "[unredactable]" }));
+        let q = format!("x={}", enc(r#"{"pwd":"s3cret","bad":"\ud800"#));
+        assert!(!Value::Object(redact_query(&q)).to_string().contains("s3cret"));
+    }
+
+    #[test]
+    fn nesting_past_the_cap_becomes_the_marker_and_still_round_trips() {
+        let deep = format!("{}{}{}", "[".repeat(40), r#"{"token":"s3cret"}"#, "]".repeat(40));
+        let got = Value::Object(redact_query(&format!("x={}", enc(&deep))));
+        let text = got.to_string();
+        assert!(!text.contains("s3cret"));
+        assert!(text.contains("[unredactable]"));
+        // Reading it back is what `ship` does with every spool line.
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), got);
+    }
+
+    #[test]
+    fn nesting_rebuilt_through_strings_is_capped_too() {
+        // Each level a JSON string holding the next: a fresh parse per level, so the
+        // parser's own limit never sees the total depth.
+        // 30 array levels inside each of 5 string levels: about 155 deep in all, past what
+        // serde_json will read back, while the escaping (doubled per string level) stays small.
+        let mut v = r#"{"token":"s3cret"}"#.to_string();
+        for _ in 0..5 {
+            let inner = serde_json::to_string(&Value::String(v)).unwrap();
+            v = format!("{}{}{}", "[".repeat(30), inner, "]".repeat(30));
+        }
+        let text = Value::Object(redact_query(&format!("x={}", enc(&v)))).to_string();
+        assert!(!text.contains("s3cret"));
+        serde_json::from_str::<Value>(&text).unwrap();
+    }
+
+    #[test]
+    fn scrub_text_removes_queries_and_userinfo_from_free_text() {
+        let got = scrub_text(r#"weird GET /x?token=s3cret&a=1 "https://u:pw@h.io/p?k=v" end"#);
+        assert!(!got.contains("s3cret") && !got.contains("pw@") && !got.contains("k=v"), "{got}");
+        assert!(got.contains("/x?[redacted]"), "{got}");
+        assert!(got.contains("https://h.io/p"), "{got}");
+    }
+
+    #[test]
+    fn scrub_url_strict_cuts_what_scrub_url_cannot_parse() {
+        assert_eq!(scrub_url_strict("android-app://com.x/path?token=s3cret"), "android-app://com.x/path");
+        assert_eq!(scrub_url_strict("https://x.io/a?sig=1"), "https://x.io/a");
+        assert_eq!(scrub_url_strict("https://x.io/a"), "https://x.io/a");
+        assert_eq!(scrub_url_strict("ftp://u:pw@h/f#x"), "ftp://h/f");
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub(crate) fn parse(line: &str) -> Option<ProxyLine> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).and_then(present);
     let status = v.get("status").and_then(Value::as_u64).and_then(|n| u16::try_from(n).ok())?;
     Some(ProxyLine {
-        ts: s("ts").and_then(|t| OffsetDateTime::parse(&t, &Rfc3339).ok()).map(rfc3339),
+        ts: s("ts").and_then(|t| OffsetDateTime::parse(&t, &Rfc3339).ok()).and_then(rfc3339),
         ip: s("ip"),
         method: s("method"),
         target: s("uri"),

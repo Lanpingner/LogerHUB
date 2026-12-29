@@ -25,7 +25,8 @@ pub(crate) fn parse(line: &str, ctx: &ParseCtx) -> Option<Entry> {
     let c = FOUND.captures(line)?;
     let ip: IpAddr = c[3].parse().ok()?;
     let local = PrimitiveDateTime::parse(&c[1], format_description!("[year]-[month]-[day] [hour]:[minute]:[second]")).ok()?;
-    Some(event("found", &c[2], &ip.to_string(), false, rfc3339(local.assume_offset(ctx.local_offset))))
+    let ts = rfc3339(local.assume_offset(ctx.local_offset)).unwrap_or_else(super::now);
+    Some(event("found", &c[2], &ip.to_string(), false, ts))
 }
 
 /// A ban, unban or attempt, as an entry. Shared with the `ban` subcommand so every ban

@@ -56,24 +56,25 @@ pub fn parse_line(kind: SourceKind, format: Format, line: &str, ctx: &ParseCtx) 
                 Format::Combined => combined::parse(line),
                 Format::Json => nginx_json::parse(line),
             };
-            Some(parsed.map(|p| p.into_entry(server)).unwrap_or_else(|| plain(line)))
+            Some(parsed.map(|p| p.into_entry(server)).unwrap_or_else(|| plain(&crate::redact::scrub_text(line))))
         }
     }
 }
 
-/// A line that did not parse, shipped as itself.
+/// A line that did not parse, shipped as given. Proxy lines are scrubbed before they get
+/// here; see `parse_line`.
 pub fn plain(line: &str) -> Entry {
     Entry { ts: now(), level: "info".into(), kind: None, msg: line.to_string(), dims: Default::default(), meta: Value::Null }
 }
 
 pub fn now() -> String {
-    rfc3339(OffsetDateTime::now_utc())
+    rfc3339(OffsetDateTime::now_utc()).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
-pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
-    t.to_offset(UtcOffset::UTC)
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+/// RFC 3339 in UTC, or `None` when the instant has no UTC form `time` can hold — year 9999
+/// at a negative offset is year 10000 in UTC, and `to_offset` panics on it.
+pub(crate) fn rfc3339(t: OffsetDateTime) -> Option<String> {
+    t.checked_to_offset(UtcOffset::UTC)?.format(&time::format_description::well_known::Rfc3339).ok()
 }
 
 /// What a proxy line says, whichever format it came in.
@@ -131,7 +132,7 @@ impl ProxyLine {
         put("host", self.host.map(Value::from));
         put("ip", self.ip.map(Value::from));
         put("ua", self.ua.map(Value::from));
-        put("referer", self.referer.map(|r| Value::from(crate::redact::scrub_url(&r).unwrap_or(r))));
+        put("referer", self.referer.map(|r| Value::from(crate::redact::scrub_url_strict(&r))));
         put("query", query.filter(|q| !q.is_empty()).map(Value::Object));
         let mut meta = Map::new();
         meta.insert("proxy".into(), Value::Object(p));
@@ -292,6 +293,38 @@ mod tests {
     fn a_found_line_with_something_that_is_not_an_ip_is_skipped() {
         let on = ParseCtx { attempts: true, ..ParseCtx::default() };
         assert!(parse_line(SourceKind::Fail2ban, Format::Combined, &FOUND.replace("198.51.100.4", "nope"), &on).is_none());
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_is_shipped_scrubbed() {
+        let line = "half a line GET /login?token=s3cret https://u:pw@x.io/";
+        let e = parse_line(SourceKind::Nginx, Format::Combined, line, &ParseCtx::default()).unwrap();
+        assert_eq!(e.kind, None);
+        assert!(!e.msg.contains("s3cret") && !e.msg.contains("pw@"), "{}", e.msg);
+    }
+
+    #[test]
+    fn a_referer_that_is_not_http_is_still_cut() {
+        let line = COMBINED.replace("https://ref.io/p?sid=9", "android-app://com.x/p?token=s3cret");
+        let e = parse_line(SourceKind::Nginx, Format::Combined, &line, &ParseCtx::default()).unwrap();
+        assert_eq!(proxy(&e)["referer"], "android-app://com.x/p");
+    }
+
+    #[test]
+    fn a_time_that_overflows_into_year_10000_does_not_panic() {
+        let line = COMBINED.replace("29/Dec/2026:10:01:02 +0100", "31/Dec/9999:23:59:59 -2359");
+        let e = parse_line(SourceKind::Nginx, Format::Combined, &line, &ParseCtx::default()).unwrap();
+        assert_eq!(e.kind.as_deref(), Some("proxy"));
+        assert!(e.ts.starts_with("20"), "falls back to now: {}", e.ts);
+    }
+
+    #[test]
+    fn nginx_hex_escapes_are_decoded_before_redaction() {
+        // nginx writes a `"` inside a request as \x22, which hid this JSON from the walk.
+        let line = r#"203.0.113.7 - - [29/Dec/2026:10:01:02 +0000] "GET /s?q={\x22token\x22:\x22s3cret\x22} HTTP/1.1" 200 1 "-" "-""#;
+        let e = parse_line(SourceKind::Nginx, Format::Combined, line, &ParseCtx::default()).unwrap();
+        assert!(!serde_json::to_string(&e).unwrap().contains("s3cret"));
+        assert_eq!(proxy(&e)["query"]["q"]["token"], "[redacted]");
     }
 
     #[test]

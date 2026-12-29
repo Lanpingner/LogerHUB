@@ -49,28 +49,40 @@ fn split_request(request: &str) -> (Option<String>, Option<String>) {
     (Some(method.to_string()), present(target))
 }
 
+/// Undoes the access log's escaping: Apache's `\"` and `\\`, and nginx's `\xHH`, which
+/// it uses for `"` and every byte outside printable ASCII. Decoded before the target is
+/// split and redacted, or a query nginx escaped would reach redaction still disguised.
 fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
-                Some(next @ ('"' | '\\')) => out.push(next),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            match b[i + 1] {
+                q @ (b'"' | b'\\') => {
+                    out.push(q);
+                    i += 2;
+                    continue;
                 }
-                None => out.push('\\'),
-            },
-            _ => out.push(ch),
+                b'x' if i + 4 <= b.len() => {
+                    if let Ok(byte) = u8::from_str_radix(std::str::from_utf8(&b[i + 2..i + 4]).unwrap_or("zz"), 16) {
+                        out.push(byte);
+                        i += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
+        out.push(b[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_time(s: &str) -> Option<String> {
     let fmt = format_description!(
         "[day]/[month repr:short]/[year]:[hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
     );
-    OffsetDateTime::parse(s, fmt).ok().map(rfc3339)
+    OffsetDateTime::parse(s, fmt).ok().and_then(rfc3339)
 }
