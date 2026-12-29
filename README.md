@@ -440,7 +440,9 @@ than a sample:
 A flood stays a flood while it stays over the limit, even once its own earlier minutes have
 raised its average. The catch: a legitimate client that first appears at more than 300
 requests a minute, such as a new integration or a load test, is listed as a flood until it
-slows down. Put it in `EDGE_IGNORE_CIDRS`.
+slows down. Put it in `EDGE_IGNORE_CIDRS`. Anything over the limit × factor (3,000 a minute by default) is
+always a flood. A slower flood that was already running more than an hour before the
+page's window has raised its own average to match, so it isn't listed until it speeds up.
 
 An address attacking two or more proxies is marked **across the fleet**. An address sending
 100 requests in 5 minutes to each of two proxies is listed even with no other signal

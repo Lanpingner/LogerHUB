@@ -181,9 +181,10 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
     const b = baseline.get(ipKey(x.labels))
     let prevHeld = -Infinity
     for (const [t, v] of [...x.points].sort((p, q) => p[0] - q[0])) {
-      const fresh = noBaseline
-        ? v > cfg.floodPerMin * cfg.floodFactor
-        : v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0)
+      // Over floor x factor is a flood whatever its history: a flood older than the hour
+      // of lead-in has raised its own baseline to match, and the ratio alone would miss it.
+      const ceiling = v > cfg.floodPerMin * cfg.floodFactor
+      const fresh = ceiling || (!noBaseline && v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0))
       // A dip shorter than the quiet period is the same flood, as for every other signal.
       const sustained = v > cfg.floodPerMin && t - prevHeld < quietMs
       if (fresh || sustained) {

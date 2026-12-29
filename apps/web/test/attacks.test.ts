@@ -79,6 +79,13 @@ describe('a long flood', () => {
     expect(a[0]).toMatchObject({ startMs: minute(80), lastMs: minute(100), status: 'ongoing' })
   })
 
+  test('a flood hours old, whose baseline has fully caught up, is still a flood over the ceiling', () => {
+    const pts = range(30, 100, 3500)
+    const base = pts.map(([m]) => [m, 3500] as [number, number])
+    const a = run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), base)] })
+    expect(a[0]).toMatchObject({ kind: 'flood', status: 'ongoing' })
+  })
+
   test('a busy address that was never a flood does not become one by staying busy', () => {
     const pts = range(80, 100, 400)
     expect(run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), pts.map(([m]) => [m, 100] as [number, number]))] })).toEqual([])
