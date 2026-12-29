@@ -124,7 +124,15 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
   const usable = (source: string, network: boolean): boolean => {
     const base = network ? source.slice(0, source.indexOf('/')) : source
     if (!isPublicAddress(base)) return false
-    return !cfg.ignore.some((c) => (network ? inCidr(base, c) : inCidr(source, c)))
+    // A network is ignored only by an entry that covers all of it. A narrower entry (your
+    // monitor's /28 inside a /24) must not hide everyone else in that network.
+    const netBits = network ? Number(source.slice(source.indexOf('/') + 1)) : 0
+    return !cfg.ignore.some((c) => {
+      if (!network) return inCidr(source, c)
+      const slash = c.indexOf('/')
+      const bits = slash === -1 ? Infinity : Number(c.slice(slash + 1))
+      return bits <= netBits && inCidr(base, c)
+    })
   }
 
   const held: Held = new Map()
@@ -236,15 +244,15 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
     if (cur.length) clusters.push(cur)
   }
 
-  // An address inside a network that is itself flooding is listed once, as the network.
-  const networks = clusters.filter((c) => c[0].network)
-  const kept = clusters.filter((c) => {
-    if (c[0].network) return true
-    const net = networkOf(c[0].source)
-    const start = Math.min(...c.map((e) => e.startMs))
-    const last = Math.max(...c.map((e) => e.lastMs))
-    return !networks.some((n) => n[0].source === net && n.some((e) => e.startMs <= last + quietMs && start <= e.lastMs + quietMs))
-  })
+  // An address that is only part of its network's flood is listed once, as the network.
+  // Only that: a member that also does something else, hits another proxy, or keeps going
+  // after the network stops is its own line, or the network's line would hide it.
+  const netEpisodes = episodes.filter((e) => e.network && e.kind === 'network')
+  const partOfNetworkFlood = (e: Episode) =>
+    e.kind === 'flood' &&
+    netEpisodes.some((n) => n.source === networkOf(e.source) && n.instance === e.instance &&
+      e.startMs >= n.startMs - quietMs && e.lastMs <= n.lastMs)
+  const kept = clusters.filter((c) => c[0].network || !c.every(partOfNetworkFlood))
 
   const attacks = kept.map((c) => toAttack(c, bans, perIp5m, nowMs, quietMs))
   return attacks.sort((a, b) => b.startMs - a.startMs || a.source.localeCompare(b.source))

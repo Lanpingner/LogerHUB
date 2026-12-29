@@ -89,6 +89,38 @@ describe('network', () => {
     expect(a[0]).toMatchObject({ kind: 'network', network: true, addresses: 38, status: 'ongoing' })
   })
 
+  const netFlood = (from: number, to: number, instance = 'web-02') => ({
+    perNet1m: [series({ net: NET, instance }, range(from, to, 400))],
+    netAddresses: [series({ net: NET, instance }, range(from, to, 38))],
+  })
+  const MEMBER = '198.51.100.7'
+
+  test('a member doing something else is still listed', () => {
+    const a = run({ ...netFlood(95, 100), auth5m: [series({ ip: MEMBER, instance: 'web-02', path: '/login' }, [[99, 40]])] })
+    expect(a.map((x) => x.source).sort()).toEqual([NET, MEMBER].sort())
+  })
+
+  test('a member flooding another proxy is still listed', () => {
+    const a = run({ ...netFlood(95, 100, 'web-02'), perIp1m: [series({ ip: MEMBER, instance: 'web-01' }, range(96, 100, 350))] })
+    expect(a.map((x) => x.source).sort()).toEqual([NET, MEMBER].sort())
+  })
+
+  test('a member that outlasts the network flood is still listed', () => {
+    const a = run({ ...netFlood(80, 85), perIp1m: [series({ ip: MEMBER, instance: 'web-02' }, range(82, 100, 350))] })
+    const member = a.find((x) => x.source === MEMBER)
+    expect(member?.status).toBe('ongoing')
+  })
+
+  test('an ignore entry narrower than the network does not hide the network', () => {
+    const cfg = attackConfig({ EDGE_IGNORE_CIDRS: '198.51.100.0/28' })
+    expect(detectAttacks(sig(netFlood(95, 100)), [], cfg, NOW).map((x) => x.source)).toEqual([NET])
+  })
+
+  test('an ignore entry covering the whole network hides it', () => {
+    const cfg = attackConfig({ EDGE_IGNORE_CIDRS: '198.51.0.0/16' })
+    expect(detectAttacks(sig(netFlood(95, 100)), [], cfg, NOW)).toEqual([])
+  })
+
   test('fewer than 10 addresses is not a network flood', () => {
     expect(run({
       perNet1m: [series({ net: NET, instance: 'web-02' }, range(95, 100, 400))],
