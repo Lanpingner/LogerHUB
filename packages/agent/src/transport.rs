@@ -20,8 +20,11 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseError {
-    /// The gateway refused the key or its scope. Retrying soon will not help.
+    /// The gateway rejected the key itself. Nothing this key sends will be accepted.
     Fatal(String),
+    /// The key is good but may not write this service and env (4403). Other services are
+    /// unaffected, so only this one waits.
+    Refused(String),
     /// Anything else: unreachable, too many connections, a dropped socket.
     Retry(String),
 }
@@ -29,7 +32,7 @@ pub enum CloseError {
 impl std::fmt::Display for CloseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CloseError::Fatal(s) | CloseError::Retry(s) => f.write_str(s),
+            CloseError::Fatal(s) | CloseError::Refused(s) | CloseError::Retry(s) => f.write_str(s),
         }
     }
 }
@@ -53,7 +56,7 @@ fn explain_close(code: u16, reason: &str, service: &str, env: &str) -> CloseErro
         4401 => CloseError::Fatal(format!(
             "the gateway rejected the API key (4401 unauthorised): it is malformed, unknown or revoked. {reason}"
         )),
-        4403 => CloseError::Fatal(format!(
+        4403 => CloseError::Refused(format!(
             "the gateway refused this connection (4403 forbidden): the key's scope does not cover service \"{service}\" and env \"{env}\". {reason}"
         )),
         4429 => CloseError::Retry(format!("too many connections for this key (4429). {reason}")),

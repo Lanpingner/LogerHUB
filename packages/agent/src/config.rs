@@ -217,7 +217,15 @@ impl ShipConfig {
 
     /// `env_key` is `LOGERHUB_API_KEY`, which beats the file.
     pub fn parse(text: &str, env_key: Option<String>) -> Result<ShipConfig, String> {
-        let raw: RawShip = toml::from_str(text).map_err(|e| e.to_string())?;
+        // Never the error's Display: it quotes the offending line, and in this file that
+        // line can be the API key.
+        let raw: RawShip = toml::from_str(text).map_err(|e| {
+            let line = e.span().map(|sp| text[..sp.start.min(text.len())].matches('\n').count() + 1);
+            match line {
+                Some(n) => format!("{} (line {n})", e.message()),
+                None => e.message().to_string(),
+            }
+        })?;
         if !(raw.url.starts_with("ws://") || raw.url.starts_with("wss://")) {
             return Err(format!("url must start with ws:// or wss://, not \"{}\"", raw.url));
         }
@@ -255,6 +263,13 @@ mod ship_tests {
     fn needs_a_key_and_a_websocket_url() {
         assert!(ShipConfig::parse("url = \"wss://h\"\nspool = \"/s\"\n", None).unwrap_err().contains("api_key"));
         assert!(ShipConfig::parse("url = \"https://h\"\napi_key = \"k\"\nspool = \"/s\"\n", None).is_err());
+    }
+
+    #[test]
+    fn a_syntax_error_never_echoes_the_key() {
+        let e = ShipConfig::parse("url = \"wss://h\"\napi_key = \"lgb_s3cret\" oops\nspool = \"/s\"\n", None).unwrap_err();
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("line 2"), "{e}");
     }
 
     #[test]

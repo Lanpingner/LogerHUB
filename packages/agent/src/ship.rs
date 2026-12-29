@@ -41,6 +41,12 @@ pub struct Shipper {
     /// send them again.
     acked: HashMap<PathBuf, HashSet<usize>>,
     counted_skips: HashSet<PathBuf>,
+    /// Service/env pairs the gateway refused (4403), and until when to leave them be.
+    refused: HashMap<Key, Instant>,
+    /// Files that could not be read for a reason that is not their content — permissions,
+    /// usually. Kept for the operator to fix, skipped so the rest of the queue moves, and
+    /// tried again after the next maintenance pass.
+    unreadable: HashSet<PathBuf>,
     failures: u32,
     counter: u64,
     last_maintain: Option<Instant>,
@@ -56,6 +62,8 @@ impl Shipper {
             dropped: 0,
             acked: HashMap::new(),
             counted_skips: HashSet::new(),
+            refused: HashMap::new(),
+            unreadable: HashSet::new(),
             failures: 0,
             counter: 0,
             last_maintain: None,
@@ -74,6 +82,7 @@ impl Shipper {
             Ok(_) => {}
             Err(e) => eprintln!("logerhub-agent ship: cannot prune the spool: {e}"),
         }
+        self.unreadable.clear();
         self.last_maintain = Some(Instant::now());
     }
 
@@ -106,8 +115,8 @@ impl Shipper {
         if self.last_maintain.is_none_or(|t| t.elapsed() >= MAINTAIN_EVERY) {
             self.maintain();
         }
-        let files = match spool::oldest(&self.cfg.spool, 16) {
-            Ok(f) => f,
+        let files = match spool::oldest(&self.cfg.spool, usize::MAX) {
+            Ok(f) => f.into_iter().filter(|p| !self.unreadable.contains(p)).take(16).collect::<Vec<_>>(),
             Err(e) => {
                 eprintln!("logerhub-agent ship: cannot list the spool {}: {e}", self.cfg.spool.display());
                 return Step::Blocked(self.backoff());
@@ -138,11 +147,18 @@ impl Shipper {
         let file = match spool::read(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                // Left in place it would be read, and refused, before every other file
-                // for ever. Its lines cannot be counted, so the loss is reported here.
-                eprintln!("logerhub-agent ship: removing unreadable spool file {}: {e}", path.display());
+            // Not a file any writer produces — too big, not a regular file. Left in place
+            // it would be refused before every other file for ever. Its lines cannot be
+            // counted, so the loss is reported here.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("logerhub-agent ship: removing spool file {}: {e}", path.display());
                 let _ = std::fs::remove_file(path);
+                return Ok(false);
+            }
+            Err(e) => {
+                if self.unreadable.insert(path.clone()) {
+                    eprintln!("logerhub-agent ship: cannot read spool file {}, skipping it for now: {e}", path.display());
+                }
                 return Ok(false);
             }
         };
@@ -160,18 +176,36 @@ impl Shipper {
             }
         }
         let mut idx = 0;
-        for (key, entries) in groups {
+        for (key, mut entries) in groups {
+            if self.refused.get(&key).is_some_and(|until| Instant::now() < *until) {
+                return Ok(false);
+            }
             let hello = match self.connection(&key) {
                 Ok((_, h)) => *h,
                 Err(CloseError::Fatal(why)) => {
                     eprintln!("logerhub-agent ship: {why}");
                     return Err(self.max_backoff);
                 }
+                Err(CloseError::Refused(why)) => {
+                    // This file waits; files for other services carry on.
+                    eprintln!("logerhub-agent ship: {why}");
+                    self.refused.insert(key, Instant::now() + self.max_backoff);
+                    return Ok(false);
+                }
                 Err(CloseError::Retry(why)) => {
                     eprintln!("logerhub-agent ship: {why}");
                     return Err(self.backoff());
                 }
             };
+            // An entry no batch can hold would be refused for ever and hold the file with it.
+            // Writers never produce one; a damaged or hand-made file can.
+            let max = hello.max_batch_bytes.saturating_sub(FRAME_OVERHEAD);
+            let before = entries.len();
+            entries.retain(|e| serde_json::to_string(e).map(|t| t.len() <= max).unwrap_or(false));
+            if entries.len() < before {
+                eprintln!("logerhub-agent ship: dropped {} entries too big for any batch", before - entries.len());
+                self.dropped += (before - entries.len()) as u64;
+            }
             for chunk in chunks(&entries, &hello) {
                 let this = idx;
                 idx += 1;
@@ -442,6 +476,62 @@ mod tests {
         run_until_empty(&mut s, &dir);
         assert!(spool::oldest(&dir, 10).unwrap().is_empty());
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    fn spool_service(dir: &std::path::Path, service: &str) {
+        let mut w = SpoolWriter::new(dir).unwrap();
+        w.push(SpoolLine { service: service.into(), env: "prod".into(), entry: crate::parse::plain("x") });
+        w.flush().unwrap();
+    }
+
+    #[test]
+    fn a_service_the_key_may_not_write_does_not_block_the_others() {
+        let dir = tempdir();
+        spool_service(&dir, "not-in-scope");
+        spool_service(&dir, "edge-nginx");
+        let (url, seen) = gateway(vec![vec![Reply::Close(4403)], vec![Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        for _ in 0..5 {
+            s.step();
+        }
+        let left = spool::oldest(&dir, 10).unwrap();
+        assert_eq!(left.len(), 1, "the refused file is kept");
+        assert_eq!(spool::read(&left[0]).unwrap().lines[0].service, "not-in-scope");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_entry_bigger_than_a_batch_is_dropped_not_wedged() {
+        let dir = tempdir();
+        let huge = SpoolLine { service: "edge-nginx".into(), env: "prod".into(), entry: crate::parse::plain(&"x".repeat(1_100_000)) };
+        let fine = SpoolLine { service: "edge-nginx".into(), env: "prod".into(), entry: crate::parse::plain("fine") };
+        let text = format!("{}\n{}\n", serde_json::to_string(&huge).unwrap(), serde_json::to_string(&fine).unwrap());
+        std::fs::write(dir.join("0000000000001-1-000001.jsonl"), text).unwrap();
+        let (url, seen) = gateway(vec![vec![Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        run_until_empty(&mut s, &dir);
+        assert!(spool::oldest(&dir, 10).unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(seen[0]["droppedSinceLast"], 1);
+    }
+
+    #[test]
+    fn a_file_ship_may_not_read_is_kept_and_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        spool_lines(&dir, 1, "locked");
+        let locked = spool::oldest(&dir, 1).unwrap().remove(0);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        spool_lines(&dir, 1, "open");
+        let (url, seen) = gateway(vec![vec![Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        for _ in 0..3 {
+            s.step();
+        }
+        assert!(locked.exists(), "a permission problem is the operator's to fix, not a reason to delete");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o640)).unwrap();
     }
 
     #[test]
