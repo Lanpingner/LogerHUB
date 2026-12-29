@@ -68,7 +68,7 @@ describe('signal queries', () => {
   const q = signalQueries(attackConfig({}))
 
   test('use the spec windows and filters', () => {
-    expect(q.perIp1m).toBe('topk(2000, sum by (ip, instance) (count_over_time({service=~".+"} | kind="proxy" | ip!="" [1m])))')
+    expect(q.perIp1m).toBe('topk(2000, sum by (ip, instance) (count_over_time({service=~".+"} | kind="proxy" | ip!="" [1m])) > 300)')
     expect(q.baselinePerMin).toContain('[1h] offset 1m')
     expect(q.baselinePerMin).toContain('/ 60')
     expect(q.notFound5m).toContain('status="404"')
@@ -81,6 +81,17 @@ describe('signal queries', () => {
     expect(q.attempts15m).toContain('action="found"')
     expect(q.attempts15m).toContain('sum by (ip, instance, jail)')
     expect(q.attempts15m).toContain('[15m]')
+  })
+
+  test('threshold signals filter in Loki, so rotating paths cannot crowd the series limit', () => {
+    expect(q.auth5m).toMatch(/>= 20\)$/)
+    expect(q.notFound5m).toMatch(/>= 50\)$/)
+    expect(q.probe5m).toMatch(/>= 3\)$/)
+    expect(q.throttled5m).toMatch(/>= 50\)$/)
+    expect(q.attempts15m).toMatch(/>= 5\)$/)
+    // The baseline and the fleet count need every address, quiet ones included.
+    expect(q.baselinePerMin).not.toMatch(/[<>]=?\s*\d+\)?$/)
+    expect(q.perIp5m).not.toContain('>')
   })
 
   test('networks are grouped before they are ranked', () => {
@@ -143,6 +154,23 @@ describe('edgeOverview', () => {
     expect(o.partial).not.toContain('countries')
     expect(o.attacks).toEqual([])
     expect(o.countries.length).toBe(2)
+  })
+
+  test('one refused signal leaves the others working', async () => {
+    fakeLoki((q, u) => {
+      if (isPerIp1m(q)) return 'refuse'
+      if (has(q, 'sum by (ip, instance, path)')) return [{ metric: { ip: ATTACKER, instance: 'web-01', path: '/login' }, values: floodRange(2, 0, 40) }]
+      return withFlood(q, u)
+    })
+    const o = await edgeOverview(15, { nowMs: NOW, env: {} })
+    expect(o.partial).toContain('attacks')
+    expect(o.attacks.map((a) => a.kind)).toEqual(['guessing'])
+  })
+
+  test('an attacker address is never pasted raw into a query', async () => {
+    const urls = fakeLoki((q, u) => (isPerIp1m(q) ? [{ metric: { ip: '2001:db8::1%`) | x', instance: 'web-01' }, values: floodRange(2, 0, 2400) }] : withFlood(q, u)))
+    await edgeOverview(15, { nowMs: NOW, env: {} })
+    expect(urls.some((u) => decodeURIComponent(u).includes('%`'))).toBe(false)
   })
 
   test('more than 300 locations: the busiest 300 plus every attacker, the rest counted', async () => {

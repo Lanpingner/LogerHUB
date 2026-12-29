@@ -122,6 +122,9 @@ function index(series: Series[], key: (l: Record<string, string>) => string): Ma
 export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, nowMs: number): Attack[] {
   const quietMs = cfg.quietMin * 60_000
   const usable = (source: string, network: boolean): boolean => {
+    // Address characters only: a source ends up inside LogQL (the attacker-location query)
+    // and in the explorer's search box.
+    if (!(network ? /^[0-9a-fA-F:.]+\/\d{1,3}$/ : /^[0-9a-fA-F:.]+$/).test(source)) return false
     const base = network ? source.slice(0, source.indexOf('/')) : source
     if (!isPublicAddress(base)) return false
     // A network is ignored only by an entry that covers all of it. A narrower entry (your

@@ -21,6 +21,8 @@ const BAN = '{service=~".+"} | kind="ban"'
 const TOP = 2000
 const MAX_LOCATIONS = 300
 const ATTACK_WINDOW_MAX = 1440
+/** One Loki query; a slow one costs its section, not the page. */
+const LOKI_TIMEOUT_MS = 20_000
 
 export interface MapLocation {
   loc: string
@@ -66,17 +68,22 @@ export function signalQueries(cfg: AttackConfig): Record<keyof Signals, string> 
     + '(regexReplaceAll "^([0-9]+[.][0-9]+[.][0-9]+)[.][0-9]+$" .ip "${1}.0/24") "${1}::/64" }}`'
   const probe = '(?i)(' + cfg.probePaths.map(escapeRe).join('|') + ').*'
   const top = (q: string) => 'topk(' + TOP + ', ' + q + ')'
+  // Thresholds are applied inside Loki where the detector would drop the point anyway, so
+  // only offending series come back: an attacker rotating through paths or addresses
+  // cannot push the answer past the series limit and blank the signal. The baseline and the
+  // fleet count need quiet addresses too, so they are not filtered.
+  const n = (v: number) => String(v)
   return {
-    perIp1m: top('sum by (ip, instance) (count_over_time(' + ip + ' [1m]))'),
+    perIp1m: top('sum by (ip, instance) (count_over_time(' + ip + ' [1m])) > ' + n(cfg.floodPerMin)),
     baselinePerMin: top('sum by (ip, instance) (count_over_time(' + ip + ' [1h] offset 1m))') + ' / 60',
-    perNet1m: top('sum by (net, instance) (count_over_time(' + net + ' [1m]))'),
-    netAddresses: top('count by (net, instance) (sum by (net, ip, instance) (count_over_time(' + net + ' [1m])))'),
-    notFound5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="404" [5m]))'),
-    probe5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | path=~`' + probe + '` [5m]))'),
-    auth5m: top('sum by (ip, instance, path) (count_over_time(' + ip + ' | status=~"401|403" [5m]))'),
-    throttled5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="429" or (status="503" and upstream="") [5m]))'),
+    perNet1m: top('sum by (net, instance) (count_over_time(' + net + ' [1m])) > ' + n(cfg.floodPerMin)),
+    netAddresses: top('count by (net, instance) (sum by (net, ip, instance) (count_over_time(' + net + ' [1m]))) >= ' + n(cfg.networkMinAddresses)),
+    notFound5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="404" [5m])) >= ' + n(cfg.scan404)),
+    probe5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | path=~`' + probe + '` [5m])) >= 3'),
+    auth5m: top('sum by (ip, instance, path) (count_over_time(' + ip + ' | status=~"401|403" [5m])) >= ' + n(cfg.guessAuth)),
+    throttled5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="429" or (status="503" and upstream="") [5m])) >= ' + n(cfg.throttled)),
     perIp5m: top('sum by (ip, instance) (count_over_time(' + ip + ' [5m]))'),
-    attempts15m: top('sum by (ip, instance, jail) (count_over_time(' + BAN + ' | action="found" | ip!="" [15m]))'),
+    attempts15m: top('sum by (ip, instance, jail) (count_over_time(' + BAN + ' | action="found" | ip!="" [15m])) >= ' + n(cfg.attempts)),
   }
 }
 
@@ -85,7 +92,7 @@ type Matrix = { metric: Record<string, string>; values: [number, string][] }[]
 
 async function loki<T>(path: string, params: Record<string, string>): Promise<T> {
   const url = LOKI + path + '?' + new URLSearchParams(params).toString()
-  const res = await fetch(url, { cache: 'no-store' })
+  const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(LOKI_TIMEOUT_MS) })
   if (!res.ok) throw new Error('Loki ' + res.status + ': ' + (await res.text().catch(() => '')).slice(0, 200))
   const body = (await res.json()) as { status?: string; data?: { result?: T } }
   if (body.status && body.status !== 'success') throw new Error('Loki answered ' + body.status)
@@ -108,7 +115,7 @@ function parseLoc(loc: string | undefined): { lat: number; lon: number } | undef
 async function geoStatus(env: Record<string, string | undefined>): Promise<EdgeOverview['geo']> {
   const base = (env.INGEST_INTERNAL_URL ?? 'http://localhost:8080').replace(/\/$/, '')
   try {
-    const res = await fetch(base + '/internal/geo', { headers: { 'x-console-secret': env.CONSOLE_SECRET ?? '' }, cache: 'no-store' })
+    const res = await fetch(base + '/internal/geo', { headers: { 'x-console-secret': env.CONSOLE_SECRET ?? '' }, cache: 'no-store', signal: AbortSignal.timeout(5_000) })
     if (!res.ok) return { mode: 'unknown' }
     return (await res.json()) as GeoStatus
   } catch {
@@ -128,7 +135,9 @@ function banEvents(rows: LogRow[]): BanEvent[] {
 
 /** A regex matching every source's addresses: the address itself, or a network's prefix. */
 function sourcesRegex(attacks: Attack[]): string {
-  const parts = attacks.map((a) => {
+  // The detector only lets address characters through; this is the second lock on the
+  // door, since the result goes inside a backquoted LogQL string.
+  const parts = attacks.filter((a) => /^[0-9a-fA-F:.]+(\/\d{1,3})?$/.test(a.source)).map((a) => {
     if (!a.network) return escapeRe(a.source)
     const base = a.source.slice(0, a.source.indexOf('/'))
     return base.includes(':') ? escapeRe(base.replace(/::$/, ':')) + '.*' : escapeRe(base.replace(/0$/, '')) + '[0-9]+'
@@ -155,10 +164,9 @@ export async function edgeOverview(
   const names = Object.keys(q) as (keyof Signals)[]
 
   const [signals, bansOutcome, geo, locRows, unlocated, countryRows, siteRows, site5xx, siteP95, proxyRows, reqTotal, visitorCount] = await Promise.all([
-    safe('attacks', undefined as Signals | undefined, async () => {
-      const results = await Promise.all(names.map((n) => range(q[n], startMs, nowMs)))
-      return Object.fromEntries(names.map((n, i) => [n, toSeries(results[i])])) as unknown as Signals
-    }),
+    // Each signal on its own: one Loki refuses leaves the other five kinds working.
+    Promise.all(names.map((n) => safe('attacks', [] as Series[], async () => toSeries(await range(q[n], startMs, nowMs)))))
+      .then((results) => Object.fromEntries(names.map((n, i) => [n, results[i]])) as unknown as Signals),
     // An hour before the window too, so a ban made just before an attack began is seen.
     searchLogs({ q: BAN_QUERY, minutes: attackMinutes + 60, limit: 2000, startMs: startMs - 3_600_000, endMs: nowMs + 60_000 }),
     geoStatus(env),
@@ -188,7 +196,7 @@ export async function edgeOverview(
     if (r?.country) bannedByCountry.set(r.country, (bannedByCountry.get(r.country) ?? 0) + 1)
   }
 
-  const attacks = signals ? detectAttacks(signals, banEvents(banRows), cfg, nowMs) : []
+  const attacks = detectAttacks(signals, banEvents(banRows), cfg, nowMs)
 
   // Where each attacker is: its busiest location over the range.
   const attackerLoc = new Map<string, { loc: string; country?: string; city?: string }>()

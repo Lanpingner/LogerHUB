@@ -236,6 +236,10 @@ describe('across the fleet', () => {
 })
 
 describe('never a source', () => {
+  test('an address with anything but address characters', () => {
+    for (const ip of ['2001:db8::1%`) | x', '2001:db8::1%eth0', '203.0.113.9`', '203.0.113.9 '])
+      expect(run({ perIp1m: [series({ ip, instance: 'web-01' }, range(98, 100, 900))] }), ip).toEqual([])
+  })
   test('private addresses', () => {
     expect(run({ perIp1m: [series({ ip: '10.0.0.5', instance: 'web-01' }, range(98, 100, 900))] })).toEqual([])
   })

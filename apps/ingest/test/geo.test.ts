@@ -57,7 +57,7 @@ describe('the database', () => {
 
 describe('isPublicAddress', () => {
   it('rejects private, loopback, link-local, CGNAT, ULA and broken input', () => {
-    for (const ip of ['10.1.2.3', '172.16.0.1', '192.168.0.1', '127.0.0.1', '169.254.1.1', '100.64.0.1', '0.0.0.0', '::1', '::', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', 'nope', ''])
+    for (const ip of ['2001:db8::1%eth0', '2001:db8::1%`x', '10.1.2.3', '172.16.0.1', '192.168.0.1', '127.0.0.1', '169.254.1.1', '100.64.0.1', '0.0.0.0', '::1', '::', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', 'nope', ''])
       expect(isPublicAddress(ip), ip).toBe(false)
   })
   it('accepts public addresses', () => {

@@ -13,10 +13,11 @@ export function ipBytes(ip: string): number[] | null {
     const b = v4.slice(1).map(Number)
     return b.every((n) => n <= 255) ? b : null
   }
-  if (!ip.includes(':')) return null
+  // Hex digits, colons and dots only. A zone identifier (`fe80::1%eth0`) is refused rather
+  // than stripped: it is never a visitor on the internet, and whatever follows the `%` is
+  // free text that must not ride along into a query.
+  if (!/^[0-9a-fA-F:.]+$/.test(ip) || !ip.includes(':')) return null
   let s = ip.toLowerCase()
-  const zone = s.indexOf('%')
-  if (zone !== -1) s = s.slice(0, zone)
   // An embedded IPv4 tail, as in ::ffff:1.2.3.4, becomes two hex groups.
   const tail = /^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(s)
   if (tail) {
