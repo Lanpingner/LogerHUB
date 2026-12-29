@@ -395,6 +395,15 @@ TypeScript client only.
 `packages/client/README.md` has the full option list, the redaction rules, and the
 body-capture modes.
 
+### In front of your services: nginx, Apache, fail2ban
+
+`packages/agent` is a small Rust binary that runs on each host. It ships reverse-proxy access
+lines (`kind:proxy`) and fail2ban bans (`kind:ban`), which appear on the **Edge** and
+**Bans** pages. It runs as two processes. `sink` reads the logs and has no network access.
+`ship` sends to LogerHUB and can't read any log. A spool directory sits between them, so a
+gateway outage costs delay, not lines. `ip:203.0.113.7` shows what one address did at the
+edge and every ban it got, on every host. Setup is in `packages/agent/README.md`.
+
 ## The things worth knowing
 
 **An outage costs delay, not logs.** When the gateway is unreachable the client
@@ -433,6 +442,7 @@ console before pushing to Loki, because Loki's own tail endpoint lags by design.
 pnpm vitest run                      # 294 tests, the client package
 node apps/ingest/smoke.mjs           # client -> gateway -> Loki, usage counters, live fan-out
 node verify.mjs                      # the whole stack, every console page over HTTP
+make agent-test                      # the edge agent's own suite (cargo)
 ```
 
 `smoke.mjs` and `verify.mjs` stand up a fake Loki, so they run without Docker.

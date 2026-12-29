@@ -1,0 +1,39 @@
+# /etc/logerhub-agent/sink.toml — no secret in it; 0644 is fine.
+spool = "/var/spool/logerhub-agent"
+state = "/var/lib/logerhub-agent/sink-state.json"
+env = "prod"
+
+# nginx, pushed over syslog. Needs the access_log line in packages/agent/README.md.
+[[source]]
+name = "nginx"
+kind = "nginx"
+input = "syslog"
+socket = "/run/logerhub-agent/syslog.sock"
+service = "edge-nginx"
+format = "json"             # combined if you keep nginx's default format
+
+# Apache, through a piped log. Apache starts `logerhub-agent pipe --source apache`.
+[[source]]
+name = "apache"
+kind = "apache"
+input = "pipe"
+service = "edge-apache"
+format = "combined"
+
+# Or any access log, tailed — no change to the proxy's config at all.
+# [[source]]
+# name = "nginx-file"
+# kind = "nginx"
+# input = "file"
+# path = "/var/log/nginx/access.log"
+# service = "edge-nginx"
+
+# fail2ban's matched attempts. Bans and unbans come from the fail2ban action instead;
+# this source is only needed for attempts, which are many on a public host.
+# [[source]]
+# name = "fail2ban-attempts"
+# kind = "fail2ban"
+# input = "file"
+# path = "/var/log/fail2ban.log"
+# service = "fail2ban"
+# attempts = true

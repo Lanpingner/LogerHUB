@@ -1,0 +1,47 @@
+[Unit]
+Description=LogerHUB edge agent: proxy and fail2ban lines into the spool
+Documentation=https://github.com/Lanpingner/LogerHUB/tree/main/packages/agent
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/logerhub-agent sink --config /etc/logerhub-agent/sink.toml
+Restart=on-failure
+RestartSec=2
+
+# logerhub-in is the primary group, so the syslog socket belongs to it and the nginx user,
+# added to that group, can write to it. logerhub is the spool's group; adm reads /var/log.
+User=logerhub-sink
+Group=logerhub-in
+SupplementaryGroups=logerhub adm
+UMask=0027
+RuntimeDirectory=logerhub-agent
+RuntimeDirectoryMode=0755
+StateDirectory=logerhub-agent
+StateDirectoryMode=0750
+
+# No network at all: sink receives on a unix socket and writes to disk. It holds no key.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectSystem=strict
+ReadWritePaths=/var/spool/logerhub-agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

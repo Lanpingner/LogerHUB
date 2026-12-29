@@ -1,0 +1,7 @@
+# /etc/logerhub-agent/ship.toml — holds the API key: 0600, owned by logerhub-ship.
+url = "wss://logs.example.com/v1/stream"
+api_key = "lgb_…"           # or set LOGERHUB_API_KEY in the unit
+spool = "/var/spool/logerhub-agent"
+# instance = "web-01"       # defaults to the host name
+# max_bytes = 268435456     # spool budget before the oldest files are pruned
+# max_age_days = 7

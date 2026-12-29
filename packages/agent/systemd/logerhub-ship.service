@@ -1,0 +1,40 @@
+[Unit]
+Description=LogerHUB edge agent: the spool to the gateway
+Documentation=https://github.com/Lanpingner/LogerHUB/tree/main/packages/agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/logerhub-agent ship --config /etc/logerhub-agent/ship.toml
+Restart=on-failure
+RestartSec=5
+
+# The only process with the API key and the network, and it cannot read a single log.
+User=logerhub-ship
+Group=logerhub
+UMask=0027
+InaccessiblePaths=/var/log
+ProtectSystem=strict
+ReadWritePaths=/var/spool/logerhub-agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

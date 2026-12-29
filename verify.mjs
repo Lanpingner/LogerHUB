@@ -1,10 +1,10 @@
 // Starts the whole stack (fake Loki + gateway + console), pushes logs through the
 // real client, then fetches every console page over HTTP and checks what rendered.
 import { createServer } from 'node:http'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { createHmac, scryptSync } from 'node:crypto'
-import { rmSync, mkdirSync, existsSync, cpSync } from 'node:fs'
+import { rmSync, mkdirSync, existsSync, cpSync, writeFileSync, appendFileSync, readdirSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -856,6 +856,124 @@ await api('/api/overview?range=24h', (b) => {
   if (b.wsConnections !== 2) missing.push('wsConnections=' + b.wsConnections + ', wanted 2')
   return missing
 })
+
+// --- the edge agent: sink, ban and ship, through the real gateway --------------------
+// Last, because every count above is of what the two clients pushed, and these lines would
+// move them. Skipped visibly without cargo, as the Python leg is without its venv.
+const cargoRan = spawnSync('cargo', ['--version']).status === 0
+if (cargoRan) {
+  console.log('building the edge agent')
+  const built = spawnSync('cargo', ['build', '-q', '--manifest-path', 'packages/agent/Cargo.toml'], { stdio: 'inherit' })
+  if (built.status !== 0) throw new Error('cargo build failed')
+  const AGENT = resolve('packages/agent/target/debug/logerhub-agent')
+  const WEB = 'http://127.0.0.1:' + WEB_PORT
+  const getJson = async (path) => (await fetch(WEB + path, { headers: { cookie } })).json()
+  const search = async (q) => (await getJson('/api/search?range=24h&limit=500&q=' + encodeURIComponent(q))).rows ?? []
+  const requestsBefore = (await getJson('/api/overview?range=24h')).classified
+
+  // Its own key, scoped to exactly its own services: the gateway's scope is a list, not a glob.
+  const edgeKey = /lgb_[\w-]+_[\w-]+/.exec(await seed(['key', 'edge', 'edge-nginx,fail2ban', 'prod']))?.[0]
+  if (!edgeKey) throw new Error('no edge key minted')
+
+  const A = resolve('apps/ingest/data/verify-agent')
+  rmSync(A, { recursive: true, force: true })
+  mkdirSync(A + '/spool-a', { recursive: true })
+  mkdirSync(A + '/spool-b')
+  const access = A + '/access.log'
+  const sock = A + '/syslog.sock'
+  const clf = () => {
+    const d = new Date()
+    const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getUTCMonth()]
+    const p = (n) => String(n).padStart(2, '0')
+    return `${p(d.getUTCDate())}/${mon}/${d.getUTCFullYear()}:${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} +0000`
+  }
+  writeFileSync(
+    access,
+    `203.0.113.7 - - [${clf()}] "GET /login?token=s3cret_edge&next=/home HTTP/1.1" 401 12 "-" "curl/8.0"\n` +
+      `198.51.100.4 - - [${clf()}] "GET / HTTP/1.1" 200 512 "https://ref.example/p?sid=s3cret_ref" "Mozilla/5.0"\n`,
+  )
+  writeFileSync(
+    A + '/sink-a.toml',
+    `spool = "${A}/spool-a"\nstate = "${A}/state-a.json"\nenv = "prod"\n\n` +
+      `[[source]]\nname = "file"\nkind = "nginx"\ninput = "file"\npath = "${access}"\nservice = "edge-nginx"\n\n` +
+      `[[source]]\nname = "sys"\nkind = "nginx"\ninput = "syslog"\nsocket = "${sock}"\nservice = "edge-nginx"\nformat = "json"\n`,
+  )
+  writeFileSync(A + '/sink-b.toml', `spool = "${A}/spool-b"\nstate = "${A}/state-b.json"\nenv = "prod"\n`)
+  for (const x of ['a', 'b']) {
+    writeFileSync(`${A}/ship-${x}.toml`, `url = "ws://127.0.0.1:${GW_PORT}/v1/stream"\napi_key = "${edgeKey}"\nspool = "${A}/spool-${x}"\ninstance = "edge-${x}"\n`)
+  }
+
+  run(AGENT, ['sink', '--config', A + '/sink-a.toml', '--from-start'], {}, 'sink')
+  await until(() => existsSync(sock), 'the syslog socket')
+  const jsonLine = JSON.stringify({
+    ts: new Date().toISOString(), ip: '192.0.2.9', method: 'GET', uri: '/api/x?page=2', status: 200, bytes: 10,
+    rt: 0.025, up: '10.0.0.2:8080', urt: '0.020', host: 'shop.example', ref: '', ua: 'curl/8.0',
+  })
+  // util-linux `logger` writes the RFC 3164 datagram nginx would. Node cannot send to a unix
+  // datagram socket at all, hence the dependency — and the visible skip without it.
+  const loggerRan = spawnSync('logger', ['--rfc3164', '-d', '-u', sock, '-t', 'nginx', jsonLine]).status === 0
+  // One ban on each of two hosts: the repeat offender the Bans page exists to show.
+  for (const x of ['a', 'b']) {
+    const r = spawnSync(AGENT, ['ban', '--jail', 'sshd', '--ip', '203.0.113.7', '--action', 'ban', '--restored', '0', '--config', `${A}/sink-${x}.toml`])
+    if (r.status !== 0) throw new Error('ban exited ' + r.status + ': ' + r.stderr)
+  }
+
+  const proxyWanted = 3 + (loggerRan ? 1 : 0)
+  let shipA = run(AGENT, ['ship', '--config', A + '/ship-a.toml'], {}, 'ship-a')
+  run(AGENT, ['ship', '--config', A + '/ship-b.toml'], {}, 'ship-b')
+  await until(async () => (await search('kind:proxy')).length >= proxyWanted - 1, 'the first proxy lines')
+
+  // ship stopped while sink keeps writing: the line must wait in the spool, not vanish.
+  shipA.kill('SIGTERM')
+  await new Promise((r) => shipA.on('exit', r))
+  appendFileSync(access, `203.0.113.7 - - [${clf()}] "POST /login HTTP/1.1" 502 0 "-" "curl/8.0"\n`)
+  await until(() => readdirSync(A + '/spool-a').some((f) => f.endsWith('.jsonl')), 'a spool file written while ship is down', 10000)
+  shipA = run(AGENT, ['ship', '--config', A + '/ship-a.toml'], {}, 'ship-a')
+  await until(
+    async () => (await search('kind:proxy')).length >= proxyWanted && (await search('kind:ban')).length >= 2,
+    'every edge line after ship restarted',
+  )
+
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:proxy'), (b) => {
+    const rows = b.rows ?? []
+    const missing = []
+    if (rows.length !== proxyWanted) missing.push('proxy rows=' + rows.length + ', wanted ' + proxyWanted)
+    if (!rows.every((r) => r.ip)) missing.push('a proxy row without ip')
+    if (!rows.every((r) => r.instance === 'edge-a')) missing.push('a proxy row lost its instance')
+    if (JSON.stringify(b).includes('s3cret')) missing.push('a query or referer secret reached the console')
+    if (!rows.some((r) => r.status === 502 && r.level === 'error')) missing.push('the line written while ship was down')
+    if (loggerRan) {
+      const viaSyslog = rows.find((r) => r.ip === '192.0.2.9')
+      if (!viaSyslog) missing.push('the syslog line')
+      else if (viaSyslog.duration !== 25 || viaSyslog.upstream !== '10.0.0.2:8080') missing.push('syslog json lost duration/upstream')
+    }
+    return missing
+  })
+  if (!loggerRan) checks.push({ path: 'agent syslog input (skipped: util-linux logger is missing)', status: 200, ok: true, missing: [] })
+
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('ip:203.0.113.7'), (b) => {
+    const kinds = new Set((b.rows ?? []).map((r) => r.kind))
+    return ['proxy', 'ban'].filter((k) => !kinds.has(k)).map((k) => 'ip: found no ' + k + ' row')
+  })
+
+  const { banSummary } = await import('./apps/web/src/lib/edge.ts')
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('kind:ban'), (b) => {
+    const s = banSummary(b.rows ?? [], { startMs: Date.now() - 86_400_000, endMs: Date.now() + 60_000, buckets: 24 })
+    const missing = []
+    if (s.current.length !== 2) missing.push('banned now=' + s.current.length + ', wanted 2')
+    const rep = s.repeat.find((r) => r.ip === '203.0.113.7')
+    if (!rep || rep.instances.join(',') !== 'edge-a,edge-b') missing.push('no repeat offender across edge-a and edge-b')
+    return missing
+  })
+
+  await api('/api/overview?range=24h', (b) =>
+    b.classified === requestsBefore ? [] : ['proxy lines moved the request count: ' + requestsBefore + ' -> ' + b.classified],
+  )
+  await page('/edge', ['Edge'])
+  await page('/bans', ['Bans'])
+} else {
+  checks.push({ path: 'edge agent (skipped: cargo is missing)', status: 200, ok: true, missing: [] })
+}
 
 // An unauthenticated request must be redirected with a real status and must
 // carry no console data. The status is asserted now that src/proxy.ts decides
