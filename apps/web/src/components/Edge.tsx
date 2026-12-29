@@ -3,21 +3,39 @@
 import Box from '@mui/material/Box'
 import Tooltip from '@mui/material/Tooltip'
 import { useRouter } from 'next/navigation'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useConsole } from '../store/console'
-import { C, latencyColor } from '../lib/tokens'
+import { C, TIME_RANGES, latencyColor } from '../lib/tokens'
 import type { SearchResponse } from '../lib/types'
 import { SEARCH_LIMIT, edgeSummary } from '../lib/edge'
 import { TimeRangeSelector } from './TimeRangeSelector'
 import { Panel, RankedBars } from './Panel'
 import { Cell, EmptyRow, TableHead } from './LogExplorer'
 import { useStatusFacts } from './status-context'
+import { EdgeMap } from './EdgeMap'
+import { AttackList } from './AttackList'
+import { EdgeSites, EdgeTopCountries } from './EdgePanels'
+import type { EdgeOverview } from '../lib/edge-queries'
+import type { Attack } from '../lib/attacks'
+import { TONE } from '../lib/edge-map'
 
 /** What the reverse proxies in front of the services saw, from the edge agent's
  *  `kind: 'proxy'` lines: traffic per host, the status mix, and who is calling. */
 export function Edge() {
-  const { range, patchFilters } = useConsole()
+  const { range, patchFilters, setRange } = useConsole()
+  const [highlight, setHighlight] = useState<string | undefined>()
+
+  // The live sections: attacks, map, countries and sites, every 10 s.
+  const { data: overview, dataUpdatedAt } = useQuery<EdgeOverview>({
+    queryKey: ['edge', range],
+    queryFn: async () => {
+      const res = await fetch('/api/edge?range=' + range)
+      if (!res.ok) throw new Error(String(res.status))
+      return res.json()
+    },
+    refetchInterval: 10_000,
+  })
   const router = useRouter()
   const publish = useStatusFacts()
 
@@ -43,6 +61,17 @@ export function Edge() {
     router.push('/explorer')
   }
 
+  // An attack opens its source's lines over a range that reaches back to its start.
+  const openAttack = (a: Attack) => {
+    const query = a.network
+      ? 'kind:proxy ip:' + (a.source.includes(':') ? a.source.replace(/::\/64$/, ':*') : a.source.replace(/0\/24$/, '*'))
+      : 'ip:' + a.source
+    const needed = (Date.now() - a.startMs) / 60_000 + 1
+    const fit = TIME_RANGES.find((r) => r.minutes >= needed) ?? TIME_RANGES[TIME_RANGES.length - 1]
+    if (fit.minutes > (TIME_RANGES.find((r) => r.key === range)?.minutes ?? 0)) setRange(fit.key)
+    explore(query)
+  }
+
   return (
     <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
       <Box sx={{ flex: 'none', display: 'flex', alignItems: 'center', gap: 2, px: 2, py: 1, borderBottom: '1px solid ' + C.border, background: C.panel }}>
@@ -56,6 +85,48 @@ export function Edge() {
       </Box>
 
       <Box sx={{ flex: 1, overflow: 'auto', p: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
+        {overview && (
+          // flex: none — the column scrolls, so these keep their own height instead of
+          // being squeezed to fit, which crushed the map to a strip.
+          <Box sx={{ flex: 'none', display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <Box sx={{ display: 'flex', gap: 3.5, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <Stat value={overview.totals.requests} label="requests" />
+              <Stat value={overview.totals.visitors} label="visitor addresses" />
+              <Stat value={overview.totals.countries} label="countries" />
+              <Stat value={overview.totals.ongoing} label="attacks going on" tone={overview.totals.ongoing ? TONE.ongoing : undefined} />
+              <Stat value={overview.totals.bannedNow} label="banned now" tone={overview.totals.bannedNow ? TONE.banned : undefined} />
+              <Box sx={{ flex: 1 }} />
+              <Box sx={{ fontSize: 11, color: C.muted }}>
+                Live · updated {new Date(dataUpdatedAt).toLocaleTimeString()}
+                {overview.unlocatedRequests ? ' · ' + overview.unlocatedRequests.toLocaleString() + ' requests without a location' : ''}
+                {overview.omittedLocations ? ' · ' + overview.omittedLocations + ' quieter places not drawn' : ''}
+              </Box>
+            </Box>
+
+            <AttackList
+              attacks={overview.attacks}
+              locations={overview.locations}
+              nowMs={dataUpdatedAt || Date.now()}
+              windowNote={overview.attacksWindowMinutes < (TIME_RANGES.find((r) => r.key === range)?.minutes ?? 0) ? 'Attacks from the last 24 h' : undefined}
+              partial={overview.partial.includes('attacks')}
+              highlight={highlight}
+              onHover={setHighlight}
+              onPick={openAttack}
+            />
+
+            <EdgeMap data={overview} highlight={highlight} onHover={setHighlight} />
+
+            <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', lg: '1fr 1.45fr' }, gap: 2 }}>
+              <EdgeTopCountries rows={overview.countries} partial={overview.partial.includes('countries')} onPick={(c) => explore('kind:proxy country:' + c)} />
+              <EdgeSites
+                rows={overview.sites}
+                partial={overview.partial.includes('sites')}
+                onPick={(r) => explore('kind:proxy instance:' + r.instance + (r.host ? ' host:' + r.host : ''))}
+              />
+            </Box>
+          </Box>
+        )}
+
         <Panel title="By host" hint={s.byHost.length + ' proxies'} flush minHeight={0}>
           <Box component="table" sx={{ width: '100%', borderCollapse: 'collapse' }}>
             <TableHead cols={['Host', 'Service', 'Requests', '2xx', '3xx', '4xx', '5xx', 'p50', 'p95']} rightFrom={2} />
@@ -115,6 +186,17 @@ export function Edge() {
           requests, so a service that also logs through the HTTP middleware is not counted twice.
         </Box>
       </Box>
+    </Box>
+  )
+}
+
+function Stat({ value, label, tone }: { value: number; label: string; tone?: string }) {
+  return (
+    <Box>
+      <Box sx={{ fontSize: 22, fontWeight: 600, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.02em', color: tone ?? C.text }}>
+        {value.toLocaleString()}
+      </Box>
+      <Box sx={{ fontSize: 12, color: C.text2 }}>{label}</Box>
     </Box>
   )
 }
