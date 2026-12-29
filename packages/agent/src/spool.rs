@@ -8,7 +8,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -155,6 +155,10 @@ impl SpoolWriter {
             // The mode is set at creation, never by a chmod after: between the two the file
             // would exist with whatever the umask allowed.
             let mut f = OpenOptions::new().write(true).create_new(true).mode(0o640).open(&tmp)?;
+            // The umask can only narrow the mode `open` asks for, and a writer started by
+            // fail2ban often runs under 077. Set exactly 0640 on the descriptor, before the
+            // file has its real name, so ship can always read what was written.
+            f.set_permissions(fs::Permissions::from_mode(0o640))?;
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
             fs::rename(&tmp, &path)?;
@@ -315,7 +319,6 @@ pub fn remove_stale_temps(dir: &Path, older_than: Duration) -> io::Result<usize>
 mod tests {
     use super::*;
     use crate::parse::plain;
-    use std::os::unix::fs::PermissionsExt;
 
     fn tempdir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("lgb-spool-{}-{}", std::process::id(), rand_suffix()));
@@ -404,6 +407,20 @@ mod tests {
         w.push(line("x"));
         let path = w.flush().unwrap().unwrap();
         unsafe { libc::umask(old) };
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[test]
+    fn files_are_0640_under_a_strict_umask_too() {
+        // fail2ban runs `ban` as root, often under umask 077: a 0600 file would be one
+        // ship cannot read, stuck at the head of the queue.
+        let dir = tempdir();
+        let old = unsafe { libc::umask(0o077) };
+        let mut w = SpoolWriter::new(&dir).unwrap();
+        w.push(line("x"));
+        let path = w.flush();
+        unsafe { libc::umask(old) };
+        let path = path.unwrap().unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
     }
 
