@@ -1,5 +1,5 @@
 import WebSocket from 'ws'
-import { HELLO_DEFAULTS, type BatchFrame, type HelloFrame, type NackFrame, type ServerFrame } from '@logguber/shared'
+import { HELLO_DEFAULTS, parseServiceLevels, type BatchFrame, type HelloFrame, type NackFrame, type ServerFrame, type ServiceLevels } from '@logguber/shared'
 
 export type TransportState = 'connecting' | 'open' | 'closed' | 'fatal'
 
@@ -23,6 +23,9 @@ export interface TransportOptions {
   backoff?: { baseMs: number; maxMs: number }
   /** The gateway's announced limits, which override the client's configured ones. Called before state `open` is reported. */
   onHello?: (h: HelloFrame) => void
+  /** The levels the LogerHUB console sets for this service: from hello and from config
+   *  frames. Only well-formed values arrive here; `{}` means it sets none. */
+  onLevels?: (l: ServiceLevels) => void
 }
 
 /** Internal test seams; not part of the public surface. */
@@ -205,6 +208,11 @@ export function buildTransport(opts: TransportOptions, hooks: TransportHooks): T
           stableTimer = setTimeout(() => { stableTimer = undefined; attempt = 0 }, stableMs)
           stableTimer.unref()
           guard(() => opts.onHello?.(hello))
+          // Absent from gateways that predate central levels: then nothing changes.
+          if (frame.levels !== undefined) {
+            const levels = parseServiceLevels(frame.levels)
+            if (levels) guard(() => opts.onLevels?.(levels))
+          }
           setState('open')
         }
         break
@@ -213,6 +221,13 @@ export function buildTransport(opts: TransportOptions, hooks: TransportHooks): T
         break
       case 'nack':
         if (release(frame.id)) guard(() => opts.onNack(frame))
+        break
+      case 'config':
+        {
+          // Malformed is ignored whole, never half-applied.
+          const levels = parseServiceLevels(frame.levels)
+          if (levels) guard(() => opts.onLevels?.(levels))
+        }
         break
       default:
         break // unknown frame types are ignored for forward compatibility

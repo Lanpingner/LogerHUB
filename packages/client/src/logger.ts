@@ -8,6 +8,7 @@ import {
   type Level,
   type LogEntry,
   type NackFrame,
+  type ServiceLevels,
 } from '@logguber/shared'
 import { hostname } from 'node:os'
 import { createBatcher } from './batcher'
@@ -18,7 +19,7 @@ import { ulid } from './ulid'
 import { createExpressMiddleware } from './middleware'
 import { createConsoleView, formatArg, type ConsoleView } from './console'
 import { createWsClientInstrumentation, createWsInstrumentation } from './ws'
-import { allows, consoleLevelFromEnv, parseLevel, sendLevelFromEnv } from './levels'
+import { CONSOLE_ENV_VARS, SEND_ENV_VAR, allows, consoleLevelFromEnv, parseLevel, sendLevelFromEnv } from './levels'
 import { startPhase, timePhase } from './phases'
 import { recordMcpCall, wrapMcpClient, wrapMcpTool } from './mcp'
 import type { Logger, LoggerOptions, LogOptions, WebSocketServerLike, WsOptions } from './types'
@@ -283,12 +284,60 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
   )
   // Built first: a failure here must not be reported through a console that does
   // not exist yet, and `enqueue` depends on it.
-  let view: ConsoleView
+  let localView: ConsoleView
   try {
-    view = createConsoleView(opts.console, opts.service)
+    localView = createConsoleView(opts.console, opts.service)
   } catch (e) {
     report('console', e)
-    view = createConsoleView(undefined, opts.service)
+    localView = createConsoleView(undefined, opts.service)
+  }
+  /* Levels the LogerHUB console sets for this service. They win over the host's own: the
+   * `level` option, LOGERHUB_LEVEL, the console options and DEBUG. Kept for the life of the
+   * process, across reconnects; `{}` hands both back to the host. A print level turns
+   * printing on even where the host had it off, so it gets a view of its own. */
+  let remote: ServiceLevels = {}
+  let remoteView: ConsoleView | undefined
+  const current = (): ConsoleView => remoteView ?? localView
+  const view: ConsoleView = {
+    write: (e) => current().write(e),
+    pendingAdd: (r) => current().pendingAdd(r),
+    pendingRemove: (id) => current().pendingRemove(id),
+    raw: (t) => current().raw(t),
+    close: () => { localView.close(); remoteView?.close() },
+  }
+  const localSend = opts.level !== undefined
+    ? 'level: ' + JSON.stringify(opts.level)
+    : process.env[SEND_ENV_VAR] !== undefined ? SEND_ENV_VAR + '=' + process.env[SEND_ENV_VAR] : 'the default (send everything)'
+  const consoleEnv = CONSOLE_ENV_VARS.find((n) => process.env[n] !== undefined)
+  const localPrint = opts.console?.level !== undefined
+    ? 'console.level: ' + JSON.stringify(opts.console.level)
+    : consoleEnv ? consoleEnv + '=' + process.env[consoleEnv] : opts.console?.enabled ? 'printing everything' : 'printing off'
+  // Printed for whoever is at the host, never sent: someone whose LOGERHUB_LEVEL seems to do
+  // nothing needs to be told why.
+  const notice = (text: string): void => {
+    try { process.stderr.write('logerhub: ' + text + '\n') } catch {}
+  }
+  function onLevels(next: ServiceLevels): void {
+    if (next.send !== remote.send) {
+      notice(next.send
+        ? 'send level ' + next.send + ' set by LogerHUB (overrides ' + localSend + ')'
+        : 'send level set by LogerHUB cleared (back to ' + localSend + ')')
+    }
+    if (next.print !== remote.print) {
+      notice(next.print
+        ? 'print level ' + next.print + ' set by LogerHUB (overrides ' + localPrint + ')'
+        : 'print level set by LogerHUB cleared (back to ' + localPrint + ')')
+      remoteView?.close()
+      remoteView = undefined
+      if (next.print) {
+        try {
+          remoteView = createConsoleView({ ...(opts.console ?? {}), enabled: true, level: next.print }, opts.service)
+        } catch (e) {
+          report('console', e)
+        }
+      }
+    }
+    remote = next
   }
   const mode = opts.spool?.mode ?? 'on-failure'
   const maxEntries = sane(opts.batch?.maxEntries, DEFAULT_MAX_ENTRIES)
@@ -348,6 +397,7 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
     onNack,
     onState,
     onHello,
+    onLevels,
     onError: (e) => report('transport', e),
   }))
 
@@ -567,7 +617,7 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
     // Not counted as a drop: `droppedSinceLast` means "the queue overflowed and lines
     // were lost", which an operator should act on, and folding a configured filter into
     // it would make that number meaningless.
-    if (!allows(sendThreshold, entry.level)) return
+    if (!allows(remote.send !== undefined ? parseLevel(remote.send) : sendThreshold, entry.level)) return
     batcher.push(entry)
   }
 
