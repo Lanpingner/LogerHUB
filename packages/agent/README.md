@@ -67,7 +67,8 @@ spool, because one created by root would lock `sink` out of it.
 
 In the console, open **Keys** and create a key scoped to exactly the services the agent
 writes, for example `edge-nginx`, `edge-apache` and `fail2ban`, in your environment. A key
-scope is a list of names, not a pattern, so `edge-*` won't work. Scoping it this way means a
+scope is a list of names, not a pattern, so `edge-*` won't work. To add a service later, edit the key's services on the
+console's **API Keys** page (the pencil beside them): the key and its secret stay the same. Scoping it this way means a
 compromised host can't write as one of your applications.
 
 ### 3. Configs

@@ -13,8 +13,10 @@ import {
   putLabel,
   saveSettings,
   setOperatorPassword,
+  setKeyServices,
   settings,
 } from '../lib/store'
+import { SCOPE_ITEM, parseServices, scopeList } from '../lib/key-scope'
 
 const INGEST_URL = (process.env.INGEST_INTERNAL_URL ?? 'http://localhost:8080').replace(/\/$/, '')
 const CONSOLE_SECRET = process.env.CONSOLE_SECRET ?? ''
@@ -72,6 +74,29 @@ export async function revokeKeyAction(id: string): Promise<void> {
   disableKey(id)
   await notifyGateway()
   revalidatePath('/keys')
+}
+
+/**
+ * Changes which services an existing key may write. The key and its secret stay the same,
+ * so nothing has to be redeployed: an added service works on its next connection, and the
+ * gateway closes open connections for a service that was removed.
+ */
+export async function updateKeyServicesAction(
+  id: string,
+  servicesRaw: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  await requireOperator()
+  const parsed = parseServices(servicesRaw)
+  if (!parsed.ok) return parsed
+  try {
+    if (!setKeyServices(id, parsed.services)) return { ok: false, error: 'That key no longer exists or has been revoked.' }
+  } catch (e) {
+    const ref = reportFailure('updateKeyServicesAction', e)
+    return { ok: false, error: `The key could not be saved (ref ${ref}). The reason is in: docker compose logs web | grep ${ref}` }
+  }
+  await notifyGateway()
+  revalidatePath('/keys')
+  return { ok: true }
 }
 
 export async function saveHierarchyAction(text: string): Promise<void> {
@@ -182,12 +207,6 @@ export async function changePasswordAction(
 }
 
 const KEY_NAME = /^[\w .-]{1,64}$/
-/** Matches the gateway's own check, so a key the console issues cannot be unusable. */
-const SCOPE_ITEM = /^[a-z0-9][a-z0-9_-]{0,63}$/i
-
-function scopeList(raw: string): string[] {
-  return [...new Set(raw.split(/[\s,]+/).map((v) => v.trim()).filter(Boolean))]
-}
 
 /**
  * Mints a key and returns the secret ONCE. It is never stored and cannot be shown
@@ -204,9 +223,9 @@ export async function createKeyAction(
   const trimmed = name.trim()
   if (!KEY_NAME.test(trimmed)) return { ok: false, error: 'Give the key a name: letters, digits, dot, dash, space.' }
 
-  const services = scopeList(servicesRaw)
-  if (services.length === 0) return { ok: false, error: 'Name at least one service the key may write.' }
-  if (!services.every((v) => SCOPE_ITEM.test(v))) return { ok: false, error: 'Service names must be alphanumeric.' }
+  const parsed = parseServices(servicesRaw)
+  if (!parsed.ok) return parsed
+  const services = parsed.services
 
   const envs = scopeList(envsRaw)
   // Required, not optional: a key with no environment scope may write any

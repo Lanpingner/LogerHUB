@@ -232,6 +232,16 @@ export function insertKey(k: NewKey): void {
   )
 }
 
+/** Replaces an active key's services. False when the key is unknown or revoked: a revoked
+ *  key stays exactly as it was when it was revoked. */
+export function setKeyServices(id: string, services: string[]): boolean {
+  return withDb(
+    (db) =>
+      Number(db.prepare('UPDATE api_keys SET service_scope = ? WHERE id = ? AND disabled_at IS NULL').run(JSON.stringify(services), id).changes) > 0,
+    false,
+  )
+}
+
 export function disableKey(id: string): void {
   withDb((db) => db.prepare('UPDATE api_keys SET disabled_at = ? WHERE id = ?').run(Date.now(), id), false)
 }

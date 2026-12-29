@@ -14,6 +14,7 @@ import { HealthDot } from './indicators'
 import { useConsole } from '../store/console'
 import { nameClientAction, revokeKeyAction, saveAccessAction, saveHierarchyAction } from '../app/actions'
 import { CreateKey } from './CreateKey'
+import { KeyServices } from './KeyServices'
 
 export interface KeyView {
   id: string
@@ -86,7 +87,7 @@ export function ApiKeys({ keys, knownServices = [] }: { keys: KeyView[]; knownSe
                       </Box>
                     </Td>
                     <Td color={C.muted}>{k.key_id}</Td>
-                    <Td>{k.service_scope.join(', ') || '—'}</Td>
+                    <Td><KeyServices id={k.id} services={k.service_scope} revoked={!!k.disabled_at} knownServices={knownServices} /></Td>
                     <Td>{k.env_scope?.join(', ') ?? 'any'}</Td>
                     <Td>{k.ip_allowlist.join(', ') || 'anywhere'}</Td>
                     <Td color={C.text2}>

@@ -70,6 +70,9 @@ const bus = createBus()
 
 // Live connections per key, so revoking a key can close its open sockets.
 const liveByKeyId = new Map<string, Set<WebSocket>>()
+/** What each live socket was authorised for, so a scope edited in the console can close
+ *  exactly the connections it no longer covers. */
+const connOf = new WeakMap<WebSocket, Conn>()
 
 /** Constant-time compare for the console's shared secret. Never accepted from a
  *  query string: URLs land in proxy and access logs. */
@@ -237,6 +240,7 @@ wss.on('connection', (ws: WebSocket, _req: IncomingMessage, conn: Conn) => {
   // individual messages cannot name a service at all.
   let set = liveByKeyId.get(conn.keyId)
   if (!set) { set = new Set(); liveByKeyId.set(conn.keyId, set) }
+  connOf.set(ws, conn)
 
   // One key must not be able to exhaust the proxy's connection table and lock
   // every other key out.
@@ -358,9 +362,23 @@ const server = createServer((req, res) => {
     let closed = 0
     for (const [keyId, sockets] of liveByKeyId) {
       const key = store.keyByKeyId(keyId)
-      if (key && !key.disabled_at) continue
-      for (const ws of sockets) { try { ws.close(4401, 'revoked') } catch {}; closed++ }
-      liveByKeyId.delete(keyId)
+      if (!key || key.disabled_at) {
+        for (const ws of sockets) { try { ws.close(4401, 'revoked') } catch {}; closed++ }
+        liveByKeyId.delete(keyId)
+        continue
+      }
+      // The key still exists, but its services or environments may have been edited:
+      // a socket writing something it no longer covers goes, the same way the handshake
+      // would refuse it now. 4403, so the client waits rather than retrying in a loop.
+      for (const ws of sockets) {
+        const c = connOf.get(ws)
+        if (!c) continue
+        const inScope = key.service_scope.includes(c.service) && (!key.env_scope || key.env_scope.includes(c.env))
+        if (inScope) continue
+        try { ws.close(4403, 'forbidden') } catch {}
+        sockets.delete(ws)
+        closed++
+      }
     }
     return json(res, 200, { closed })
   }
