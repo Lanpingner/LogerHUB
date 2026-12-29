@@ -10,6 +10,7 @@
 //!
 //! The spool directory is the whole interface between the writers and `ship`.
 
+pub mod ban;
 pub mod config;
 pub mod parse;
 pub mod redact;

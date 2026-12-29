@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use logerhub_agent::config::{DEFAULT_SINK_CONFIG, SinkConfig};
-use logerhub_agent::sink;
+use logerhub_agent::{ban, sink};
 
 const USAGE: &str = "\
 usage:
@@ -56,6 +56,30 @@ fn main() -> ExitCode {
             let Some(source) = args.value("--source") else { return usage() };
             match SinkConfig::load(&args.config()) {
                 Ok(cfg) => sink::run_pipe(&cfg, &source, std::io::BufReader::new(std::io::stdin())).map_or_else(fail, |()| ExitCode::SUCCESS),
+                Err(e) => fail(e),
+            }
+        }
+        "ban" => {
+            let cfg = match SinkConfig::load(&args.config()) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            if args.rest.first().map(String::as_str) == Some("sync") {
+                return match ban::sync(&cfg.spool, &cfg.env) {
+                    Ok(n) => {
+                        println!("{n} current bans written to the spool");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                };
+            }
+            let (Some(jail), Some(ip), Some(action)) = (args.value("--jail"), args.value("--ip"), args.value("--action")) else {
+                return usage();
+            };
+            let line = ban::parse_restored(args.value("--restored").as_deref())
+                .and_then(|restored| ban::ban_entry(&jail, &ip, &action, restored, &cfg.env));
+            match line.and_then(|l| ban::write(&cfg.spool, vec![l])) {
+                Ok(_) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             }
         }
