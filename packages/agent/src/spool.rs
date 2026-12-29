@@ -6,7 +6,8 @@
 //! it is acknowledged, and prunes the oldest past a byte budget and an age.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,8 @@ use crate::wire::SpoolLine;
 
 pub const FLUSH_LINES: usize = 500;
 pub const FLUSH_AFTER: Duration = Duration::from_secs(1);
+pub const BUFFER_FACTOR: usize = 20;
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Process-wide, so two writer threads in one process never pick the same name.
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,8 +27,12 @@ pub struct SpoolWriter {
     dir: PathBuf,
     max_lines: usize,
     max_age: Duration,
-    buf: Vec<SpoolLine>,
+    buf: VecDeque<SpoolLine>,
     first_at: Option<Instant>,
+    dropped: u64,
+    /// After a failed write, `flush_if_due` waits until here rather than retrying on every
+    /// line while the disk is full.
+    retry_at: Option<Instant>,
 }
 
 impl SpoolWriter {
@@ -40,34 +47,75 @@ impl SpoolWriter {
         if !dir.is_dir() {
             DirBuilder::new().recursive(true).mode(0o770).create(dir)?;
         }
-        Ok(SpoolWriter { dir: dir.to_path_buf(), max_lines: max_lines.max(1), max_age, buf: Vec::new(), first_at: None })
+        Ok(SpoolWriter {
+            dir: dir.to_path_buf(),
+            max_lines: max_lines.max(1),
+            max_age,
+            buf: VecDeque::new(),
+            first_at: None,
+            dropped: 0,
+            retry_at: None,
+        })
     }
 
+    /// Buffers a line. While writes are failing the buffer is held to `BUFFER_FACTOR`
+    /// files' worth and the oldest lines are dropped and counted, so a full disk costs
+    /// lines rather than all the memory the host has.
     pub fn push(&mut self, line: SpoolLine) {
         if self.buf.is_empty() {
             self.first_at = Some(Instant::now());
         }
-        self.buf.push(line);
+        if self.buf.len() >= self.max_lines * BUFFER_FACTOR {
+            self.buf.pop_front();
+            self.dropped += 1;
+        }
+        self.buf.push_back(line);
+    }
+
+    /// Lines dropped because the buffer was full while writes failed.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     pub fn pending(&self) -> usize {
         self.buf.len()
     }
 
-    /// Flushes when `max_lines` are waiting, or the oldest has waited `max_age`.
+    /// Flushes when `max_lines` are waiting, or the oldest has waited `max_age` — but not
+    /// within a second of a failed write.
     pub fn flush_if_due(&mut self) -> io::Result<Option<PathBuf>> {
+        if self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return Ok(None);
+        }
         let old = self.first_at.is_some_and(|t| t.elapsed() >= self.max_age);
         if self.buf.len() >= self.max_lines || (old && !self.buf.is_empty()) { self.flush() } else { Ok(None) }
     }
 
-    /// Writes everything waiting as one file and returns its final path; `None` when empty.
-    /// On error the lines stay buffered, so the next flush retries them.
+    /// Writes everything waiting, as files of at most `max_lines`, and returns the last
+    /// path; `None` when empty. On error the unwritten lines stay buffered.
     pub fn flush(&mut self) -> io::Result<Option<PathBuf>> {
-        if self.buf.is_empty() {
-            return Ok(None);
+        let mut last = None;
+        while !self.buf.is_empty() {
+            let n = self.buf.len().min(self.max_lines);
+            match self.write_file(n) {
+                Ok(path) => {
+                    self.buf.drain(..n);
+                    last = Some(path);
+                }
+                Err(e) => {
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                    return Err(e);
+                }
+            }
         }
+        self.first_at = None;
+        self.retry_at = None;
+        Ok(last)
+    }
+
+    fn write_file(&self, n: usize) -> io::Result<PathBuf> {
         let mut text = String::new();
-        for line in &self.buf {
+        for line in self.buf.iter().take(n) {
             text.push_str(&serde_json::to_string(line).map_err(io::Error::other)?);
             text.push('\n');
         }
@@ -85,13 +133,13 @@ impl SpoolWriter {
             // The rename is durable only once the directory entry is.
             File::open(&self.dir)?.sync_all()
         })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+        match written {
+            Ok(()) => Ok(path),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        self.buf.clear();
-        self.first_at = None;
-        Ok(Some(path))
     }
 }
 
@@ -110,12 +158,19 @@ pub struct PruneReport {
     pub lines: usize,
 }
 
-fn is_spool_file(path: &Path) -> bool {
+fn is_spool_name(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.') && n.ends_with(".jsonl"))
 }
 
+/// Regular files only. Anyone in the spool's group can create entries in it, so a symlink
+/// or a fifo there is not a writer's output and is never listed, read or followed.
 fn spool_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut out: Vec<PathBuf> = fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| is_spool_file(p)).collect();
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| is_spool_name(p))
+        .collect();
     out.sort();
     Ok(out)
 }
@@ -127,12 +182,31 @@ pub fn oldest(dir: &Path, limit: usize) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The file's bytes, opened without following a link and refused unless it is a regular
+/// file of at most `MAX_FILE_BYTES`. `O_NONBLOCK` so a fifo cannot hang the open.
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "larger than any writer produces"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "grew past the limit while read"));
+    }
+    Ok(bytes)
+}
+
 pub fn read(path: &Path) -> io::Result<SpoolFile> {
-    let text = fs::read_to_string(path)?;
+    let bytes = read_bytes(path)?;
     let mut lines = Vec::new();
     let mut skipped = 0;
-    for raw in text.lines().filter(|l| !l.trim().is_empty()) {
-        match serde_json::from_str::<SpoolLine>(raw) {
+    for raw in bytes.split(|&b| b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)) {
+        match serde_json::from_slice::<SpoolLine>(raw) {
             Ok(l) => lines.push(l),
             Err(_) => skipped += 1,
         }
@@ -141,11 +215,11 @@ pub fn read(path: &Path) -> io::Result<SpoolFile> {
 }
 
 fn age(path: &Path) -> Duration {
-    fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default()
+    fs::symlink_metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default()
 }
 
 fn line_count(path: &Path) -> usize {
-    fs::read(path).map(|b| b.iter().filter(|&&c| c == b'\n').count()).unwrap_or(0)
+    read_bytes(path).map(|b| b.iter().filter(|&&c| c == b'\n').count()).unwrap_or(0)
 }
 
 /// Removes files older than `max_age`, then the oldest until the rest fit in `max_bytes`.
@@ -162,7 +236,7 @@ pub fn prune(dir: &Path, max_bytes: u64, max_age: Duration) -> io::Result<PruneR
     for p in spool_files(dir)? {
         if age(&p) >= max_age { remove(&p, &mut report) } else { kept.push(p) }
     }
-    let size = |p: &PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let size = |p: &PathBuf| fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0);
     let mut total: u64 = kept.iter().map(size).sum();
     for p in &kept {
         if total <= max_bytes {
@@ -298,6 +372,63 @@ mod tests {
         let report = prune(&dir, newest, Duration::from_secs(3600)).unwrap();
         assert_eq!(report, PruneReport { files: 2, lines: 3 });
         assert_eq!(oldest(&dir, 10).unwrap(), vec![paths[2].clone()]);
+    }
+
+    #[test]
+    fn a_writer_that_cannot_write_holds_a_bounded_buffer_and_counts_the_rest() {
+        let dir = tempdir();
+        let mut w = SpoolWriter::with_limits(&dir, 2, Duration::from_secs(60)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        for n in 0..100 {
+            w.push(line(&format!("l{n}")));
+            let _ = w.flush_if_due();
+        }
+        assert!(w.flush().is_err());
+        assert_eq!(w.pending(), 2 * BUFFER_FACTOR);
+        assert_eq!(w.dropped(), 100 - 2 * BUFFER_FACTOR as u64);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        w.flush().unwrap();
+        let files = oldest(&dir, 1000).unwrap();
+        assert_eq!(files.len(), BUFFER_FACTOR, "written in files of at most max_lines");
+        // The newest lines are the ones kept.
+        let last = read(files.last().unwrap()).unwrap();
+        assert_eq!(last.lines.last().unwrap().entry.msg, "l99");
+    }
+
+    #[test]
+    fn a_symlink_planted_in_the_spool_is_never_read() {
+        // Anyone in the spool's group can create entries in it. A link to ship.toml would
+        // otherwise have ship send its own API key to the gateway as log lines.
+        let dir = tempdir();
+        let secret = dir.join("..").join(format!("lgb-secret-{}", rand_suffix()));
+        std::fs::write(&secret, "{\"service\":\"x\",\"env\":\"y\",\"entry\":{\"ts\":\"t\",\"level\":\"info\",\"msg\":\"api_key\"}}\n").unwrap();
+        let link = dir.join("0000000000001-1-000001.jsonl");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(oldest(&dir, 10).unwrap().is_empty());
+        assert!(read(&link).is_err());
+        std::fs::remove_file(&secret).unwrap();
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_one_skipped_line() {
+        let dir = tempdir();
+        let mut w = SpoolWriter::new(&dir).unwrap();
+        w.push(line("ok"));
+        let path = w.flush().unwrap().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"\xff\xfe\n");
+        std::fs::write(&path, bytes).unwrap();
+        let f = read(&path).unwrap();
+        assert_eq!((f.lines.len(), f.skipped), (1, 1));
+    }
+
+    #[test]
+    fn an_oversized_file_is_refused_not_read_into_memory() {
+        let dir = tempdir();
+        let path = dir.join("0000000000001-1-000001.jsonl");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert_eq!(read(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
