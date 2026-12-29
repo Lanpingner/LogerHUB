@@ -12,4 +12,5 @@
 
 pub mod parse;
 pub mod redact;
+pub mod spool;
 pub mod wire;
