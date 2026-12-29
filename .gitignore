@@ -26,3 +26,4 @@ packages/python-client/.venv*/
 
 # Built Python distributions; `uv build` regenerates them.
 packages/python-client/dist/
+packages/agent/target/

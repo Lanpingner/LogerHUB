@@ -25,7 +25,8 @@ PLATFORM   ?= linux/amd64
 export REGISTRY PROJECT TAG
 
 .PHONY: help env build push release pull deploy logs down verify cert tls-up \
-        py-env py-test py-build py-check py-publish-test py-publish
+        py-env py-test py-build py-check py-publish-test py-publish \
+        agent-test agent-build agent-static
 
 # The address a browser will type. `make cert HOST=203.0.113.4` or
 # HOST=logs.example.com. Validated below before it reaches a shell: a hostname
@@ -59,6 +60,11 @@ help:
 	@echo '    make py-check        twine check, without uploading'
 	@echo '    make py-publish-test upload to TestPyPI, to rehearse'
 	@echo '    make py-publish      upload to PyPI. Permanent.'
+	@echo ''
+	@echo '  The edge agent, packages/agent:'
+	@echo '    make agent-test      run its suite'
+	@echo '    make agent-build     release build for this machine'
+	@echo '    make agent-static    fully static build, runs on any Linux'
 	@echo ''
 	@echo '  TAG=$(TAG)  REGISTRY=$(REGISTRY)  PROJECT=$(PROJECT)'
 
@@ -206,6 +212,21 @@ py-publish: py-check
 	@ls -1 $(PY_DIR)/dist
 	@printf 'Publish the above to PyPI permanently? [y/N] ' && read ans && [ "$$ans" = y ]
 	$(TWINE) upload $(PY_DIR)/dist/*
+
+AGENT := --manifest-path packages/agent/Cargo.toml
+
+agent-test:
+	cargo test $(AGENT)
+
+agent-build:
+	cargo build --release $(AGENT)
+
+# Static against musl, so the one binary runs on any Linux whatever its glibc. Needs
+# `rustup target add x86_64-unknown-linux-musl` once. clang compiles the C and assembly
+# that `ring` (the TLS crypto) bundles; there is no C library to link at run time.
+agent-static:
+	CC_x86_64_unknown_linux_musl=clang cargo build --release --target x86_64-unknown-linux-musl $(AGENT)
+	@echo 'packages/agent/target/x86_64-unknown-linux-musl/release/logerhub-agent'
 
 logs:
 	docker compose logs -f ingest web
