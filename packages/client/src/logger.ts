@@ -331,7 +331,18 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
       remoteView = undefined
       if (next.print) {
         try {
-          remoteView = createConsoleView({ ...(opts.console ?? {}), enabled: true, level: next.print }, opts.service)
+          // Where the host chose no output, stderr: stdout may be a protocol stream (a stdio
+          // MCP server), and one line there corrupts every frame after it. A host that had
+          // printing off gets no log file it did not ask for either.
+          const host = opts.console ?? {}
+          const chose = host.stream !== undefined || host.output !== undefined
+          remoteView = createConsoleView({
+            ...host,
+            enabled: true,
+            level: next.print,
+            ...(chose ? {} : { output: 'stderr' as const }),
+            ...(host.enabled ? {} : { file: undefined }),
+          }, opts.service)
         } catch (e) {
           report('console', e)
         }

@@ -160,3 +160,20 @@ describe('print level', () => {
     expect(out.text()).not.toContain('hidden')
   })
 })
+
+describe('print level, where the host chose no output', () => {
+  it('prints to stderr, never stdout, which may be a protocol stream', async () => {
+    const lines = notices()
+    const stdout: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation(((s: string | Uint8Array) => { stdout.push(String(s)); return true }) as typeof process.stdout.write)
+    const g = await gateway({ hello: { levels: { print: 'info' } } })
+    const log = createLogger({ ...base, url: g.url })
+    closeables.push(log)
+    await waitFor(() => g.conns.length === 1)
+    await sleep(50)
+    log.warn('to stderr')
+    await log.flush()
+    expect(stdout.some((l) => l.includes('to stderr'))).toBe(false)
+    expect(lines.some((l) => l.includes('to stderr'))).toBe(true)
+  })
+})

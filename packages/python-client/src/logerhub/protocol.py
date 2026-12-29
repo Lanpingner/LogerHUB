@@ -101,7 +101,27 @@ def batch_frame(
     return frame
 
 
-SERVER_FRAMES = ("hello", "ack", "nack")
+SERVER_FRAMES = ("hello", "ack", "nack", "config")
+
+
+def parse_service_levels(value: object) -> dict[str, str] | None:
+    """The `levels` the LogerHUB console sets for a service, or None when malformed.
+
+    `{}` is valid and means the console sets nothing. Anything else wrong — an unknown
+    level, a number, a list — makes the whole value None, so it is ignored rather than
+    half-applied.
+    """
+    if not isinstance(value, dict):
+        return None
+    out: dict[str, str] = {}
+    for key in ("send", "print"):
+        v = value.get(key)
+        if v is None:
+            continue
+        if not isinstance(v, str) or v not in LEVELS:
+            return None
+        out[key] = v
+    return out
 
 
 def parse_server_frame(text: object) -> dict[str, Any] | None:

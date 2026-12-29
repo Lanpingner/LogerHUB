@@ -156,6 +156,15 @@ class Logger:
         return self._core.batcher.pending()
 
 
+def _notice(text: str) -> None:
+    """A line for whoever is at the host, never sent: someone whose LOGERHUB_LEVEL seems
+    to do nothing needs to be told why."""
+    try:
+        sys.stderr.write("logerhub: " + text + "\n")
+    except Exception:
+        pass
+
+
 class _Core:
     """Everything one logger and its children share: queue, spool, socket, thread."""
 
@@ -171,6 +180,9 @@ class _Core:
         send_threshold: int | None,
         on_error: Callable[[Exception], None],
         console: Callable[[dict[str, Any]], None] | None,
+        make_printer: Callable[[int], Callable[[dict[str, Any]], None]] | None = None,
+        local_send: str = "the default (send everything)",
+        local_print: str = "printing off",
     ) -> None:
         self.batcher = batcher
         self.spool = spool
@@ -181,6 +193,15 @@ class _Core:
         self.send_threshold = send_threshold
         self.on_error = on_error
         self.console = console
+        #: Levels the LogerHUB console sets for this service. They win over the host's own
+        #: (`level`, LOGERHUB_LEVEL, `console_level`, DEBUG) and last for the life of the
+        #: process; `{}` hands both back. Swapped whole, so a reader on another thread sees
+        #: one state or the other, never a mix.
+        self.remote: dict[str, str] = {}
+        self._remote_printer: Callable[[dict[str, Any]], None] | None = None
+        self._make_printer = make_printer
+        self._local_send = local_send
+        self._local_print = local_print
 
         self._transport_factory = transport_factory
         self._transport: Any = None
@@ -222,13 +243,16 @@ class _Core:
             # what makes `level="info"` with `DEBUG=7` useful — noisy debug on your
             # terminal while the archive stays clean. Filtering before the print would
             # make the two settings fight instead of compose.
-            if self.console is not None:
+            remote = self.remote
+            printer = self._remote_printer if "print" in remote else self.console
+            if printer is not None:
                 try:
-                    self.console(entry)
+                    printer(entry)
                 except Exception as e:
                     self.on_error(e)
-            if self.send_threshold is not None:
-                if SYSLOG_SEVERITY.get(level, SYSLOG_SEVERITY["info"]) > self.send_threshold:
+            threshold = SYSLOG_SEVERITY[remote["send"]] if "send" in remote else self.send_threshold
+            if threshold is not None:
+                if SYSLOG_SEVERITY.get(level, SYSLOG_SEVERITY["info"]) > threshold:
                     # Not counted as a drop. `droppedSinceLast` means "the queue overflowed
                     # and lines were lost", which an operator should act on; mixing a
                     # configured filter into it would make that number meaningless.
@@ -336,6 +360,24 @@ class _Core:
         if self.spool is not None:
             self.spool.ack(batch_id)
         self.on_error(RuntimeError(f"gateway refused batch {batch_id}: {reason}"))
+
+    def on_levels(self, levels: Mapping[str, str]) -> None:
+        """Applies levels from the LogerHUB console, printing one line per change."""
+        before = self.remote
+        nxt = dict(levels)
+        if nxt.get("send") != before.get("send"):
+            if nxt.get("send"):
+                _notice(f"send level {nxt['send']} set by LogerHUB (overrides {self._local_send})")
+            else:
+                _notice(f"send level set by LogerHUB cleared (back to {self._local_send})")
+        if nxt.get("print") != before.get("print"):
+            if nxt.get("print"):
+                _notice(f"print level {nxt['print']} set by LogerHUB (overrides {self._local_print})")
+                self._remote_printer = self._make_printer(SYSLOG_SEVERITY[nxt["print"]]) if self._make_printer else None
+            else:
+                _notice(f"print level set by LogerHUB cleared (back to {self._local_print})")
+                self._remote_printer = None
+        self.remote = nxt
 
     def on_hello(self, frame: Mapping[str, Any]) -> None:
         self.batcher.set_limits(frame.get("maxEntriesPerBatch"))
@@ -705,6 +747,34 @@ def create_logger(
         if threshold is not None:
             printer = printer_for(threshold, colour=console_color)
 
+    # For levels the LogerHUB console sets: a print level turns printing on at that level,
+    # through the caller's own printer when they gave one.
+    custom = console if callable(console) else None
+
+    def make_printer(threshold: int) -> Callable[[dict[str, Any]], None]:
+        if custom is None:
+            return printer_for(threshold, colour=console_color)
+
+        def filtered(entry: dict[str, Any]) -> None:
+            if SYSLOG_SEVERITY.get(str(entry.get("level", "info")), SYSLOG_SEVERITY["info"]) <= threshold:
+                custom(entry)
+
+        return filtered
+
+    if level is not None:
+        local_send = f"level={level!r}"
+    elif os.environ.get("LOGERHUB_LEVEL") is not None:
+        local_send = "LOGERHUB_LEVEL=" + os.environ["LOGERHUB_LEVEL"]
+    else:
+        local_send = "the default (send everything)"
+    env_name = next((n for n in ("LOGERHUB_CONSOLE_LEVEL", "DEBUG") if os.environ.get(n) is not None), None)
+    if console_level is not None:
+        local_print = f"console_level={console_level!r}"
+    elif env_name is not None:
+        local_print = env_name + "=" + os.environ[env_name]
+    else:
+        local_print = "printing everything" if console is True else "printing off"
+
     batcher = Batcher(max_entries=batch_max_entries, max_ms=batch_max_ms, max_queue=batch_max_queue)
 
     def make_transport(core: _Core) -> Any:
@@ -716,6 +786,7 @@ def create_logger(
             on_ack=core.on_ack,
             on_nack=core.on_nack,
             on_hello=core.on_hello,
+            on_levels=core.on_levels,
             on_error=core.on_error,
             tls_verify=tls_verify,
             ca_file=ca_file,
@@ -731,6 +802,9 @@ def create_logger(
         send_threshold=send_threshold,
         on_error=report,
         console=printer,
+        make_printer=make_printer,
+        local_send=local_send,
+        local_print=local_print,
     )
     batcher._on_cut = core.wake
     _LIVE.append(core)

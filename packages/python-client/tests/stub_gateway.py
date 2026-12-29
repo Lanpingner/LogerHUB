@@ -172,6 +172,11 @@ class StubGateway:
         """Garbage, to prove the transport does not fall over on it."""
         self._broadcast_text(text)
 
+    def connections_seen(self) -> int:
+        """Connections open right now."""
+        with self._lock:
+            return len(self._sockets)
+
     def drop_connections(self) -> None:
         """Abort every open socket at the transport, with no close handshake at all.
 

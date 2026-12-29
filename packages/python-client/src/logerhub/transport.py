@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import websocket
 
-from .protocol import HELLO_DEFAULTS, parse_server_frame
+from .protocol import HELLO_DEFAULTS, parse_server_frame, parse_service_levels
 
 DEFAULT_ACK_TIMEOUT_MS = 30_000
 DEFAULT_HELLO_TIMEOUT_MS = 10_000
@@ -92,6 +92,7 @@ class Transport:
         on_hello: Callable[[dict[str, Any]], None],
         on_error: Callable[[Exception], None],
         on_backoff: Callable[[float], None] | None = None,
+        on_levels: Callable[[dict[str, str]], None] | None = None,
         tls_verify: bool = True,
         ca_file: str | None = None,
         ack_timeout_ms: int = DEFAULT_ACK_TIMEOUT_MS,
@@ -99,6 +100,7 @@ class Transport:
         backoff: tuple[int, int] = DEFAULT_BACKOFF,
         stable_ms: int = DEFAULT_STABLE_MS,
     ) -> None:
+        self._on_levels = on_levels
         self._url = url
         self._api_key = api_key
         self._service = service
@@ -315,6 +317,9 @@ class Transport:
             self._ack_window = window if isinstance(window, int) and window >= 1 else HELLO_DEFAULTS["ackWindow"]
             self._ready = True
         self._guard(lambda: self._on_hello(frame))
+        # Absent from gateways that predate central levels: then nothing changes.
+        if "levels" in frame:
+            self._deliver_levels(frame.get("levels"))
 
     def _pump_once(self, socket: websocket.WebSocket) -> None:
         try:
@@ -329,6 +334,9 @@ class Transport:
             # part is how an ack gets attributed to the wrong batch.
             return
         kind = frame.get("t")
+        if kind == "config":
+            self._deliver_levels(frame.get("levels"))
+            return
         batch_id = frame.get("id")
         if not isinstance(batch_id, str):
             return
@@ -351,6 +359,13 @@ class Transport:
                     True if retryable is None else bool(retryable),
                 )
             )
+
+    def _deliver_levels(self, raw: object) -> None:
+        levels = parse_service_levels(raw)
+        if levels is None or self._on_levels is None:
+            return
+        on_levels = self._on_levels
+        self._guard(lambda: on_levels(levels))
 
     def _expire_in_flight(self) -> None:
         now = time.monotonic()
