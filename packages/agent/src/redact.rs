@@ -48,21 +48,27 @@ pub fn scrub_url(raw: &str) -> Option<String> {
 }
 
 /// A raw query string as a map: percent-decoded, secret keys redacted, url values scrubbed,
-/// a repeated key kept as an array.
+/// JSON-looking values parsed and redacted inside, a repeated key kept as an array.
+///
+/// The same order as the HTTP middleware's `redactBody(scrubUrlValues(query))`: a top-level
+/// url is scrubbed first, then a value that parses as a JSON object or array is walked and
+/// every secret key in it, at any depth, replaced.
 pub fn redact_query(raw: &str) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
-        let value = if is_secret_key(&k) {
+        let secret = is_secret_key(&k);
+        let value = if secret {
             Value::String(REDACTED.to_string())
         } else {
-            Value::String(scrub_url(&v).unwrap_or_else(|| v.into_owned()))
+            walk(Value::String(scrub_url(&v).unwrap_or_else(|| v.into_owned())))
         };
         match out.get_mut(k.as_ref()) {
             None => {
                 out.insert(k.into_owned(), value);
             }
-            // A secret key stays one "[redacted]" however often it repeats.
-            Some(Value::String(s)) if s == REDACTED => {}
+            // A secret key stays one marker however often it repeats. Decided by the key,
+            // never by the value: a value that happens to read "[redacted]" is data.
+            Some(_) if secret => {}
             Some(Value::Array(items)) => items.push(value),
             Some(first) => {
                 let prev = first.take();
@@ -72,6 +78,38 @@ pub fn redact_query(raw: &str) -> Map<String, Value> {
     }
     out
 }
+
+/// `redactBody`'s walk: strings that parse as a JSON container are replaced by it and
+/// walked, secret keys at any depth become the marker.
+fn walk(v: Value) -> Value {
+    match v {
+        Value::String(s) => match parse_json_container(&s) {
+            Some(parsed) => walk(parsed),
+            None => Value::String(s),
+        },
+        Value::Array(items) => Value::Array(items.into_iter().map(walk).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, child)| {
+                    let child = if is_secret_key(&k) { Value::String(REDACTED.to_string()) } else { walk(child) };
+                    (k, child)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn parse_json_container(s: &str) -> Option<Value> {
+    let t = s.trim();
+    if !t.starts_with('{') && !t.starts_with('[') {
+        return None;
+    }
+    // serde_json's recursion limit (128) bounds a hostile, deeply nested value, so the walk
+    // above cannot be driven into a stack overflow through it.
+    serde_json::from_str(t).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +157,37 @@ mod tests {
     #[test]
     fn decodes_percent_and_plus() {
         assert_eq!(Value::Object(redact_query("q=a%20b+c")), json!({ "q": "a b c" }));
+    }
+
+    #[test]
+    fn a_value_that_reads_like_the_marker_does_not_swallow_the_next_one() {
+        assert_eq!(Value::Object(redact_query("q=%5Bredacted%5D&q=x")), json!({ "q": ["[redacted]", "x"] }));
+    }
+
+    #[test]
+    fn a_repeated_secret_key_stays_one_marker() {
+        assert_eq!(Value::Object(redact_query("token=a&token=b")), json!({ "token": "[redacted]" }));
+    }
+
+    #[test]
+    fn redacts_inside_a_json_value_at_any_depth_like_redact_body() {
+        let q = r#"filter={"token":"x","a":{"password":"p","b":1},"list":[{"secret":2}]}"#;
+        assert_eq!(
+            Value::Object(redact_query(&q.replace('"', "%22"))),
+            json!({ "filter": { "token": "[redacted]", "a": { "password": "[redacted]", "b": 1 }, "list": [{ "secret": "[redacted]" }] } })
+        );
+    }
+
+    #[test]
+    fn a_json_string_nested_in_json_is_walked_too() {
+        let v = r#"{"inner":"{\"apikey\":\"k\"}"}"#;
+        let q = format!("x={}", url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>());
+        assert_eq!(Value::Object(redact_query(&q)), json!({ "x": { "inner": { "apikey": "[redacted]" } } }));
+    }
+
+    #[test]
+    fn a_value_that_only_looks_like_json_is_kept() {
+        assert_eq!(Value::Object(redact_query("x=%7Bnope")), json!({ "x": "{nope" }));
     }
 
     #[test]
