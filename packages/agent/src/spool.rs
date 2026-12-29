@@ -19,6 +19,12 @@ pub const FLUSH_LINES: usize = 500;
 pub const FLUSH_AFTER: Duration = Duration::from_secs(1);
 pub const BUFFER_FACTOR: usize = 20;
 pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// The largest spool line, which is Loki's own line limit: a bigger entry would be refused
+/// downstream anyway, and a file of `FLUSH_LINES` of them still fits in `MAX_FILE_BYTES`
+/// only because files are split by bytes too.
+pub const MAX_LINE_BYTES: usize = 262_144;
+/// What a cut-down message keeps.
+const TRUNCATED_MSG_BYTES: usize = 4096;
 
 /// Process-wide, so two writer threads in one process never pick the same name.
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +36,7 @@ pub struct SpoolWriter {
     buf: VecDeque<SpoolLine>,
     first_at: Option<Instant>,
     dropped: u64,
+    max_file_bytes: u64,
     /// After a failed write, `flush_if_due` waits until here rather than retrying on every
     /// line while the disk is full.
     retry_at: Option<Instant>,
@@ -54,6 +61,7 @@ impl SpoolWriter {
             buf: VecDeque::new(),
             first_at: None,
             dropped: 0,
+            max_file_bytes: MAX_FILE_BYTES,
             retry_at: None,
         })
     }
@@ -61,7 +69,8 @@ impl SpoolWriter {
     /// Buffers a line. While writes are failing the buffer is held to `BUFFER_FACTOR`
     /// files' worth and the oldest lines are dropped and counted, so a full disk costs
     /// lines rather than all the memory the host has.
-    pub fn push(&mut self, line: SpoolLine) {
+    pub fn push(&mut self, mut line: SpoolLine) {
+        cut_down(&mut line);
         if self.buf.is_empty() {
             self.first_at = Some(Instant::now());
         }
@@ -73,6 +82,13 @@ impl SpoolWriter {
     }
 
     /// Lines dropped because the buffer was full while writes failed.
+    /// Files are split before they would pass this. `MAX_FILE_BYTES` unless a test says
+    /// otherwise; never above it, or `read` would refuse what was written.
+    pub fn with_max_file_bytes(mut self, n: u64) -> Self {
+        self.max_file_bytes = n.min(MAX_FILE_BYTES);
+        self
+    }
+
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -91,13 +107,14 @@ impl SpoolWriter {
         if self.buf.len() >= self.max_lines || (old && !self.buf.is_empty()) { self.flush() } else { Ok(None) }
     }
 
-    /// Writes everything waiting, as files of at most `max_lines`, and returns the last
-    /// path; `None` when empty. On error the unwritten lines stay buffered.
+    /// Writes everything waiting, as files of at most `max_lines` lines and
+    /// `max_file_bytes` bytes, and returns the last path; `None` when empty. On error the
+    /// unwritten lines stay buffered.
     pub fn flush(&mut self) -> io::Result<Option<PathBuf>> {
         let mut last = None;
         while !self.buf.is_empty() {
-            let n = self.buf.len().min(self.max_lines);
-            match self.write_file(n) {
+            let (text, n) = self.next_file_text()?;
+            match self.write_file(&text) {
                 Ok(path) => {
                     self.buf.drain(..n);
                     last = Some(path);
@@ -113,12 +130,23 @@ impl SpoolWriter {
         Ok(last)
     }
 
-    fn write_file(&self, n: usize) -> io::Result<PathBuf> {
+    /// As many buffered lines as fit in one file, and how many that is: at least one.
+    fn next_file_text(&self) -> io::Result<(String, usize)> {
         let mut text = String::new();
-        for line in self.buf.iter().take(n) {
-            text.push_str(&serde_json::to_string(line).map_err(io::Error::other)?);
+        let mut n = 0;
+        for line in self.buf.iter().take(self.max_lines) {
+            let json = serde_json::to_string(line).map_err(io::Error::other)?;
+            if n > 0 && (text.len() + json.len() + 1) as u64 > self.max_file_bytes {
+                break;
+            }
+            text.push_str(&json);
             text.push('\n');
+            n += 1;
         }
+        Ok((text, n))
+    }
+
+    fn write_file(&self, text: &str) -> io::Result<PathBuf> {
         let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let name = format!("{ms:013}-{}-{:06}.jsonl", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
         let tmp = self.dir.join(format!(".{name}.tmp"));
@@ -140,6 +168,28 @@ impl SpoolWriter {
                 Err(e)
             }
         }
+    }
+}
+
+/// Brings a line under `MAX_LINE_BYTES`: the message is cut and marked, the structured
+/// fields replaced by `{"truncated": true}`, and if that is still too big the dims go too.
+fn cut_down(line: &mut SpoolLine) {
+    let size = |l: &SpoolLine| serde_json::to_string(l).map(|t| t.len()).unwrap_or(usize::MAX);
+    if size(line) <= MAX_LINE_BYTES {
+        return;
+    }
+    let msg = &mut line.entry.msg;
+    if msg.len() > TRUNCATED_MSG_BYTES {
+        let mut end = TRUNCATED_MSG_BYTES;
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg.truncate(end);
+    }
+    msg.push_str(" [truncated]");
+    line.entry.meta = serde_json::json!({ "truncated": true });
+    if size(line) > MAX_LINE_BYTES {
+        line.entry.dims.clear();
     }
 }
 
@@ -429,6 +479,38 @@ mod tests {
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(MAX_FILE_BYTES + 1).unwrap();
         assert_eq!(read(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_line_past_the_line_limit_is_cut_down_at_push() {
+        let dir = tempdir();
+        let mut w = SpoolWriter::new(&dir).unwrap();
+        let mut big = line(&"x".repeat(MAX_LINE_BYTES * 2));
+        big.entry.meta = serde_json::json!({ "proxy": { "ua": "y".repeat(MAX_LINE_BYTES) } });
+        w.push(big);
+        let path = w.flush().unwrap().unwrap();
+        let back = read(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.len() <= MAX_LINE_BYTES + 1, "{}", text.len());
+        let e = &back.lines[0].entry;
+        assert!(e.msg.ends_with("[truncated]"));
+        assert_eq!(e.meta, serde_json::json!({ "truncated": true }));
+    }
+
+    #[test]
+    fn files_are_split_by_bytes_as_well_as_lines() {
+        let dir = tempdir();
+        let mut w = SpoolWriter::with_limits(&dir, 500, Duration::from_secs(60)).unwrap().with_max_file_bytes(1000);
+        for _ in 0..10 {
+            w.push(line(&"z".repeat(300)));
+        }
+        w.flush().unwrap();
+        let files = oldest(&dir, 100).unwrap();
+        assert!(files.len() >= 4, "{}", files.len());
+        for f in &files {
+            assert!(std::fs::metadata(f).unwrap().len() <= 1000);
+        }
+        assert_eq!(files.iter().map(|f| read(f).unwrap().lines.len()).sum::<usize>(), 10);
     }
 
     #[test]
