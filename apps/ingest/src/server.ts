@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { HELLO_DEFAULTS, LOKI_LIMITS, type BatchFrame } from '@logguber/shared'
+import { HELLO_DEFAULTS, LOKI_LIMITS, type BatchFrame, type ServiceLevels } from '@logguber/shared'
 import { openStore, type Store } from './store.ts'
 import { clientIp, ipAllowed, parseKey, secretMatches } from './auth.ts'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
@@ -73,6 +73,9 @@ const liveByKeyId = new Map<string, Set<WebSocket>>()
 /** What each live socket was authorised for, so a scope edited in the console can close
  *  exactly the connections it no longer covers. */
 const connOf = new WeakMap<WebSocket, Conn>()
+/** The levels each socket was last told, as JSON, so a reload sends `config` only where
+ *  they changed. */
+const levelsSent = new WeakMap<WebSocket, string>()
 
 /** Constant-time compare for the console's shared secret. Never accepted from a
  *  query string: URLs land in proxy and access logs. */
@@ -265,7 +268,13 @@ wss.on('connection', (ws: WebSocket, _req: IncomingMessage, conn: Conn) => {
   }
   set.add(ws)
 
-  ws.send(JSON.stringify({ t: 'hello', ...HELLO_DEFAULTS }))
+  // The console's levels for this service ride in hello, so a client that reconnects after
+  // a change made while it was away is current from its first entry. A store error must
+  // not cost the connection: the client then keeps its own levels.
+  let levels: ServiceLevels = {}
+  try { levels = store.serviceLevels(conn.service) } catch (e) { store.logError(conn.keyId, 'levels_read_failed', String(e)) }
+  levelsSent.set(ws, JSON.stringify(levels))
+  ws.send(JSON.stringify({ t: 'hello', ...HELLO_DEFAULTS, levels }))
 
   // A ping nobody answers proves nothing. Track the pong and drop a socket that
   // misses two, so half-open connections are reaped instead of accumulating.
@@ -418,7 +427,29 @@ const server = createServer((req, res) => {
         closed++
       }
     }
-    return json(res, 200, { closed })
+    // Levels the console changed: one config frame to each open connection of the service
+    // whose levels differ from what it was last told. Read once per service.
+    let configured = 0
+    const byService = new Map<string, string>()
+    for (const sockets of liveByKeyId.values()) {
+      for (const ws of sockets) {
+        const c = connOf.get(ws)
+        if (!c || ws.readyState !== ws.OPEN) continue
+        let now = byService.get(c.service)
+        if (now === undefined) {
+          try { now = JSON.stringify(store.serviceLevels(c.service)) } catch (e) {
+            store.logError(c.keyId, 'levels_read_failed', String(e))
+            continue
+          }
+          byService.set(c.service, now)
+        }
+        if (levelsSent.get(ws) === now) continue
+        try { ws.send('{"t":"config","levels":' + now + '}') } catch { continue }
+        levelsSent.set(ws, now)
+        configured++
+      }
+    }
+    return json(res, 200, { closed, configured })
   }
 
   // HTTP fallback: same validation, dedupe and rollup path as the stream.

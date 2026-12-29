@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { parseServiceLevels, type ServiceLevels } from '@logguber/shared'
 
 export interface UsageRow {
   hour: number
@@ -97,6 +98,14 @@ CREATE TABLE IF NOT EXISTS dimension_labels (
   PRIMARY KEY (dim_key, dim_value)
 );
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+-- Log levels the console sets per service (send: what is stored; print: what the
+-- process prints). A missing row, or a NULL level, leaves it to the host.
+CREATE TABLE IF NOT EXISTS service_levels (
+  service TEXT PRIMARY KEY,
+  send_level TEXT,
+  print_level TEXT,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS operators (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
@@ -207,6 +216,7 @@ export function openStore(file: string) {
 
   const st = {
     keyByKeyId: db.prepare('SELECT * FROM api_keys WHERE key_id = ?'),
+    serviceLevels: db.prepare('SELECT send_level, print_level FROM service_levels WHERE service = ?'),
     touchKey: db.prepare('UPDATE api_keys SET last_used_at = ?, last_used_ip = ? WHERE id = ?'),
     settings: db.prepare('SELECT json FROM settings WHERE id = 1'),
     putSettings: db.prepare(
@@ -300,6 +310,12 @@ export function openStore(file: string) {
     settings,
     saveSettings(next: Settings) {
       st.putSettings.run(JSON.stringify({ ...next, configVersion: next.configVersion + 1 }))
+    },
+    /** The console's levels for a service; `{}` when it sets none. A stored value that
+     *  is not a level is ignored, so a hand-edited row cannot reach the clients. */
+    serviceLevels(service: string): ServiceLevels {
+      const row = st.serviceLevels.get(service) as { send_level: string | null; print_level: string | null } | undefined
+      return parseServiceLevels({ send: row?.send_level ?? undefined, print: row?.print_level ?? undefined }) ?? {}
     },
     keyByKeyId(keyId: string): ApiKey | undefined {
       const row = st.keyByKeyId.get(keyId) as Record<string, unknown> | undefined

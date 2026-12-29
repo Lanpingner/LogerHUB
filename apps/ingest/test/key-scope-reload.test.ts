@@ -52,7 +52,7 @@ it('closes only the connections for a removed service', async () => {
   sql.prepare('UPDATE api_keys SET service_scope = ?').run(JSON.stringify(['edge-nginx']))
   sql.close()
   const res = await fetch(base + '/internal/reload', { method: 'POST', headers: { 'x-console-secret': 's3cret-console' } })
-  expect(await res.json()).toEqual({ closed: 1 })
+  expect(await res.json()).toMatchObject({ closed: 1 })
 
   expect(await apache.closed).toBe(4403)
   let nginxOpen = true
@@ -149,6 +149,6 @@ it('refuses a batch once the key no longer allows the sender address, and on rel
   a.ws.send(JSON.stringify({ t: 'batch', id: 'b1', entries: [{ ts: new Date().toISOString(), level: 'info', msg: 'hi' }] }))
   expect(await a.closed).toBe(4403)
   const res = await fetch('http://127.0.0.1:' + port + '/internal/reload', { method: 'POST', headers: { 'x-console-secret': 's3cret-console' } })
-  expect(await res.json()).toEqual({ closed: 1 })
+  expect(await res.json()).toMatchObject({ closed: 1 })
   expect(await b.closed).toBe(4403)
 }, 30_000)

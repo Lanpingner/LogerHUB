@@ -88,11 +88,42 @@ export interface NackFrame {
   retryable: boolean
 }
 
+/** Levels the console sets for a service. An absent level is the host's to decide. */
+export interface ServiceLevels {
+  /** Entries below this are not sent. */
+  send?: Level
+  /** Entries below this are not printed by the process. */
+  print?: Level
+}
+
 export interface HelloFrame {
   t: 'hello'
   maxEntriesPerBatch: number
   maxBatchBytes: number
   ackWindow: number
+  /** The console's levels for this connection's service; `{}` when it sets none. Absent
+   *  from gateways that predate central levels. */
+  levels?: ServiceLevels
 }
 
-export type ServerFrame = HelloFrame | AckFrame | NackFrame
+/** Sent when the console changes a service's levels, to its open connections. */
+export interface ConfigFrame {
+  t: 'config'
+  levels: ServiceLevels
+}
+
+export type ServerFrame = HelloFrame | AckFrame | NackFrame | ConfigFrame
+
+/** A `levels` value as received, or null when it is malformed in any way, so it is ignored
+ *  whole rather than half-applied. `{}` is valid and means "the console sets nothing". */
+export function parseServiceLevels(v: unknown): ServiceLevels | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return null
+  const out: ServiceLevels = {}
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (k !== 'send' && k !== 'print') continue
+    if (val === undefined || val === null) continue
+    if (typeof val !== 'string' || !(LEVELS as readonly string[]).includes(val)) return null
+    out[k] = val as Level
+  }
+  return out
+}
