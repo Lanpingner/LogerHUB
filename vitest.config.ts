@@ -7,6 +7,7 @@ export default defineConfig({
       'packages/shared/test/**/*.test.ts',
       'packages/client/test/**/*.test.ts',
       'apps/ingest/test/**/*.test.ts',
+      'apps/web/test/**/*.test.ts',
     ],
   },
 })
