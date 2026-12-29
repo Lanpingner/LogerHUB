@@ -425,6 +425,24 @@ The two thresholds compose, which is the useful part:
 LOGERHUB_LEVEL=info DEBUG=7 python worker.py   # all of it locally, info and up archived
 ```
 
+### Set from LogerHUB
+
+Both levels can also be set centrally, per service, on the console's **Services** page
+(**Log levels**). A level set there **wins** over everything on the host — `level=`, `console=` and `console_level=`,
+`LOGERHUB_LEVEL`, `LOGERHUB_CONSOLE_LEVEL` and `DEBUG` — and every host of the service
+follows it within a second, without a restart. "Set on the host" hands a level back.
+
+- The levels arrive when the client connects and whenever they change; the process keeps
+  them across reconnects and outages. A restarted process starts from its own settings
+  until it connects.
+- A send level applies to lines logged from then on; lines already queued are still sent.
+- A print level turns printing on at that level even where the host had it off. Printing
+  turned on this way goes to stderr unless the host chose an output itself, so a stdio
+  protocol stream is never written to.
+- Each change prints one line on stderr, and never sends it:
+  `logerhub: send level info set by LogerHUB (overrides LOGERHUB_LEVEL=debug)`.
+- A gateway older than this sends no levels; a client older than this ignores them.
+
 ## Levels
 
 Python's names and the wire's differ, so both spellings work and map to one wire level:

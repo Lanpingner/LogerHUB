@@ -395,6 +395,16 @@ TypeScript client only.
 `packages/client/README.md` has the full option list, the redaction rules, and the
 body-capture modes.
 
+### Log levels, set from the console
+
+On the **Services** page, **Log levels** sets per service what every host sends to
+LogerHUB and what it prints. A level set there wins over the host's own settings
+(`LOGERHUB_LEVEL`, `DEBUG`, the client's options), reaches connected clients within a
+second, and is given to every later connection. "Set on the host" hands it back. It needs
+`@leviathan.systems/logerhub-client` 0.7 or `logerhub-client` 0.6; older clients keep
+their own levels. Because the console wins, it can also make hosts send debug lines they
+were configured to keep: set it with that in mind.
+
 ### In front of your services: nginx, Apache, fail2ban
 
 `packages/agent` is a small Rust binary that runs on each host. It ships reverse-proxy access
