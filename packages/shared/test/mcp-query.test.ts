@@ -211,6 +211,8 @@ describe('edge fields', () => {
     ['jail:sshd', '| jail = "sshd"'],
     ['action:ban', '| action = "ban"'],
     ['kind:proxy', '| kind = "proxy"'],
+    ['country:GB', '| country = "GB"'],
+    ['host:shop.example', '| host = "shop.example"'],
   ])('%s compiles to a metadata filter', (text, logql) => {
     expect(parse(text).issues).toEqual([])
     expect(compile(q(text)).logql).toContain(logql)

@@ -9,6 +9,9 @@ import { LokiPushError, pushToLoki } from './loki.ts'
 import { createBus, type Filter, type LiveEntry } from './bus.ts'
 import { rollupRows } from './rollup.ts'
 import { validate } from './validate.ts'
+import { dirname, join } from 'node:path'
+import { GeoUpdater, parseGeoMode } from './geo.ts'
+import { enrichGeo, sourceLoc } from './geo-enrich.ts'
 
 const PORT = Number(process.env.PORT ?? 8080)
 const DB_FILE = process.env.LOGGUBER_DB ?? './data/logguber.db'
@@ -29,6 +32,11 @@ const BATCH_BURST = Number(process.env.BATCH_BURST ?? 50)
 const ENV_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/i
 
 const store: Store = openStore(DB_FILE)
+
+// Visitor locations. A bad GEOIP value stops the gateway at startup, where the operator
+// sees it, rather than silently storing lines without locations.
+const geo = new GeoUpdater({ mode: parseGeoMode(process.env.GEOIP), dir: join(dirname(DB_FILE), 'geoip') })
+void geo.start()
 
 /**
  * First start with an empty operator table gets `admin` / `admin`, flagged so the
@@ -88,9 +96,11 @@ async function handleBatch(conn: Conn, frame: BatchFrame): Promise<{ ok: true } 
     return { ok: false, reason: 'too many entries', retryable: false }
   }
 
-  const { ok: entries, rejected } = validate(frame.entries)
+  const { ok: valid, rejected } = validate(frame.entries)
   if (rejected) store.logError(conn.keyId, 'entries_rejected', `${rejected} of ${frame.entries.length}`)
-  if (!entries.length) return { ok: false, reason: 'no valid entries', retryable: false }
+  if (!valid.length) return { ok: false, reason: 'no valid entries', retryable: false }
+  // Before the live tail and storage both, so the two show the same location.
+  const entries = enrichGeo(valid, (ip) => geo.lookup(ip))
 
   // Dedupe, per key. A claim is provisional until the batch is actually stored:
   // only a *completed* claim makes a retry a duplicate. Acking an incomplete
@@ -114,6 +124,9 @@ async function handleBatch(conn: Conn, frame: BatchFrame): Promise<{ ok: true } 
       url: LOKI_URL,
       metadataKeys: levels.filter((l) => l !== 'service'),
       sourceIp: conn.ip,
+      // Looked up per batch rather than kept from the handshake: a long-lived stream
+      // opened before the first database download would otherwise never get one.
+      sourceLoc: sourceLoc(conn.ip, (ip) => geo.lookup(ip)),
     })
   } catch (e) {
     // A refusal Loki will repeat is not worth retrying: the client would hold
@@ -326,6 +339,14 @@ const server = createServer((req, res) => {
     beat.unref?.()
     req.on('close', () => { clearInterval(beat); unsubscribe() })
     return
+  }
+
+  // Where the location database stands, for the console's Edge page.
+  if (url.pathname === '/internal/geo') {
+    if (!consoleSecretOk(req.headers['x-console-secret'])) {
+      return json(res, 401, { error: 'unauthorised' })
+    }
+    return json(res, 200, geo.status())
   }
 
   // Tell the gateway a key changed, so a revoked key's open sockets close now

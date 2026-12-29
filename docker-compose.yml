@@ -26,6 +26,10 @@ services:
       # Caddy) is 1; add one for each additional hop, such as Cloudflare. The
       # per-key IP allowlist is only as correct as this number.
       TRUSTED_PROXY_HOPS: '${TRUSTED_PROXY_HOPS:-1}'
+      # Visitor locations for the Edge page: dbip downloads DB-IP City Lite into
+      # /data/geoip and checks daily (the only outbound connection the gateway makes);
+      # off disables lookups; file:/path uses a database you supply (mount it).
+      GEOIP: '${GEOIP:-dbip}'
     volumes:
       - store:/data
     # Loopback only: your reverse proxy reaches this, the internet does not.

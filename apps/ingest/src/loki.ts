@@ -1,5 +1,5 @@
 import type { LogEntry } from '@logguber/shared'
-import { LOKI_LIMITS } from '@logguber/shared'
+import { LOKI_LIMITS, locKey } from '@logguber/shared'
 
 /**
  * A refused push, carrying whether retrying it could ever work.
@@ -32,6 +32,9 @@ export interface LokiPushOptions {
    *  every entry: the sender cannot set it, and it is the only record of where a
    *  line actually came from once the connection is gone. */
   sourceIp?: string
+  /** Where that address is, as the map's `"lat,lon"` key: how the Edge map places a proxy.
+   *  Gateway-stamped like `sourceIp`, so equally unforgeable. */
+  sourceLoc?: string
 }
 
 /** Per entry kind, the `meta.<section>` fields promoted into Loki's structured
@@ -64,8 +67,12 @@ export const METADATA_FROM_META = {
   // From the edge agent. `method`, `path`, `status` and `duration_ms` repeat the request
   // names so `status:>=500` and `duration:>1000` reach proxy lines with no new terms. `ua`,
   // `referer` and `query` stay in the line: free text, unbounded, no use as a filter.
-  proxy: ['server', 'method', 'path', 'status', 'duration_ms', 'upstream', 'ip'],
+  proxy: ['server', 'method', 'path', 'status', 'duration_ms', 'upstream', 'ip', 'host'],
   ban: ['action', 'jail', 'ip'],
+  // Written by the gateway, never by a sender (`enrichGeo` drops theirs). `loc` is not a
+  // field of the section: it is computed from `lat`/`lon` below, rounded, as the map's
+  // grouping key. `lat`/`lon` themselves stay in the line.
+  geo: ['country', 'city'],
 } as const
 
 /**
@@ -84,12 +91,13 @@ export const METADATA_FROM_META = {
  */
 const ALWAYS_PROMOTED_DIMS = ['trace_id', 'task_id', 'request_id', 'instance', 'api_key_id'] as const
 
-function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string): Record<string, string> {
+function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string, sourceLoc?: string): Record<string, string> {
   const out: Record<string, string> = {}
   // First, so it survives the metadata ceilings below: a sender can push the
   // count over the limit with its own dims, and the gateway's own observation is
   // the one entry that must not be the casualty.
   if (sourceIp) out.source_ip = sourceIp
+  if (sourceLoc) out.source_loc = sourceLoc
   for (const k of [...extra, ...ALWAYS_PROMOTED_DIMS]) {
     const v = e.dims?.[k]
     if (typeof v === 'string' && v) out[k] = v
@@ -103,6 +111,8 @@ function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string): Re
       if (v != null && typeof v !== 'object') out[k] = String(v)
     }
   }
+  const geo = (e.meta as Record<string, unknown> | undefined)?.geo as { lat?: unknown; lon?: unknown } | undefined
+  if (geo && typeof geo.lat === 'number' && typeof geo.lon === 'number') out.loc = locKey(geo.lat, geo.lon)
   // Respect Loki's ceilings rather than letting the distributor reject the batch.
   const keys = Object.keys(out)
   if (keys.length > LOKI_LIMITS.maxMetadataEntries) {
@@ -116,7 +126,7 @@ function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string): Re
   return out
 }
 
-function line(e: LogEntry, sourceIp?: string): string {
+function line(e: LogEntry, sourceIp?: string, sourceLoc?: string): string {
   const body: Record<string, unknown> = {}
   // The sender's payload is spread FIRST, then the validated fields are written
   // over it. The other order let a sender's `meta.msg` or `meta.dims` replace the
@@ -134,6 +144,7 @@ function line(e: LogEntry, sourceIp?: string): string {
   // beginning with `_` are dropped. In the line as well as in metadata because
   // Loki does not return structured metadata from query_range by default.
   if (sourceIp) body._source_ip = sourceIp
+  if (sourceLoc) body._source_loc = sourceLoc
   // Dimensions go in the line as well as in structured metadata: Loki does not
   // return metadata in query_range values by default, so a reader would
   // otherwise see rows with no company or user.
@@ -146,6 +157,7 @@ function line(e: LogEntry, sourceIp?: string): string {
       _line_truncated: true,
       _bytes: Buffer.byteLength(s),
       ...(sourceIp ? { _source_ip: sourceIp } : {}),
+      ...(sourceLoc ? { _source_loc: sourceLoc } : {}),
     })
   }
   return s
@@ -168,7 +180,7 @@ export async function pushToLoki(
       streams.set(key, s)
     }
     const ns = String(BigInt(Date.parse(e.ts) || Date.now()) * 1000000n)
-    s.values.push([ns, line(e, opts.sourceIp), structuredMetadata(e, opts.metadataKeys, opts.sourceIp)])
+    s.values.push([ns, line(e, opts.sourceIp, opts.sourceLoc), structuredMetadata(e, opts.metadataKeys, opts.sourceIp, opts.sourceLoc)])
   }
 
   const res = await fetch(`${opts.url.replace(/\/$/, '')}/loki/api/v1/push`, {

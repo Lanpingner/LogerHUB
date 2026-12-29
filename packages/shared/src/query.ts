@@ -92,6 +92,8 @@ export const FIELDS = {
    *  ban it earned, which is the question a ban raises. */
   ip: { kind: 'meta', label: 'ip', numeric: false, help: 'Client address at the proxy, or a banned address' },
   jail: { kind: 'meta', label: 'jail', numeric: false, help: 'fail2ban jail' },
+  country: { kind: 'meta', label: 'country', numeric: false, help: 'Visitor country (two-letter code), from the IP database' },
+  host: { kind: 'meta', label: 'host', numeric: false, help: 'Site requested at the proxy' },
   action: { kind: 'meta', label: 'action', numeric: false, help: 'fail2ban ban, unban or found' },
 } as const
 
