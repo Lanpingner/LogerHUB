@@ -400,7 +400,8 @@ body-capture modes.
 On the **Services** page, **Log levels** sets per service what every host sends to
 LogerHUB and what it prints. A level set there wins over the host's own settings
 (`LOGERHUB_LEVEL`, `DEBUG`, the client's options), reaches connected clients within a
-second, and is given to every later connection. "Set on the host" hands it back. It needs
+second (within 15 seconds if the gateway was restarting when you saved), and is given to
+every later connection. "Set on the host" hands it back. It needs
 `@leviathan.systems/logerhub-client` 0.7 or `logerhub-client` 0.6; older clients keep
 their own levels. Because the console wins, it can also make hosts send debug lines they
 were configured to keep: set it with that in mind.

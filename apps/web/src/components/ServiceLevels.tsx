@@ -61,7 +61,7 @@ function Row({ service, levels }: { service: string; levels: Levels }) {
       if (!r.ok) { setNote({ text: r.error, bad: true }); return }
       setNote({
         text: r.configured === null
-          ? 'Saved. The gateway was not reached: hosts get it when they next connect.'
+          ? 'Saved. The gateway was not reached now; it picks the change up within 15 seconds.'
           : 'Saved. Applied to ' + r.configured + ' open ' + (r.configured === 1 ? 'connection' : 'connections') + ' now.',
         bad: r.configured === null,
       })

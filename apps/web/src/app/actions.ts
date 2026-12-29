@@ -68,7 +68,8 @@ async function notifyGateway(): Promise<{ closed?: number; configured?: number }
     })
     return res.ok ? ((await res.json()) as { closed?: number; configured?: number }) : undefined
   } catch {
-    // The gateway also polls the config version, so a missed call costs seconds.
+    // Revoked keys and scope changes are also enforced on each batch, and the gateway
+    // re-reads log levels every 15 s, so a missed call costs seconds, not correctness.
     return undefined
   }
 }
@@ -96,7 +97,7 @@ export async function setServiceLevelsAction(
   }
   const answer = await notifyGateway()
   revalidatePath('/services')
-  // null: saved, but the gateway was not reached; connections pick it up when they reconnect.
+  // null: saved, but the gateway was not reached; it re-reads the levels within 15 s.
   return { ok: true, configured: answer?.configured ?? null }
 }
 

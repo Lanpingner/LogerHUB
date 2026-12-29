@@ -331,7 +331,7 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
       remoteView = undefined
       if (next.print) {
         try {
-          // Where the host chose no output, stderr: stdout may be a protocol stream (a stdio
+          // Where the host had printing off and chose no output, stderr: stdout may be a protocol stream (a stdio
           // MCP server), and one line there corrupts every frame after it. A host that had
           // printing off gets no log file it did not ask for either.
           const host = opts.console ?? {}
@@ -340,7 +340,9 @@ export function buildCore(opts: LoggerOptions, hooks: CoreHooks): LoggerCore {
             ...host,
             enabled: true,
             level: next.print,
-            ...(chose ? {} : { output: 'stderr' as const }),
+            // A host already printing keeps its stream; only one that had printing off
+            // is moved to stderr.
+            ...(chose || host.enabled ? {} : { output: 'stderr' as const }),
             ...(host.enabled ? {} : { file: undefined }),
           }, opts.service)
         } catch (e) {

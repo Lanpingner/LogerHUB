@@ -30,7 +30,7 @@ afterEach(() => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-async function gateway() {
+async function gateway(extraEnv: Record<string, string> = {}) {
   dir = mkdtempSync(join(tmpdir(), 'levels-'))
   const db = join(dir, 'db.sqlite')
   const out = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'seed.ts'), 'key', 'k', 'api,worker', 'prod'], {
@@ -39,7 +39,7 @@ async function gateway() {
   const key = /lgb_[\w-]+_[\w-]+/.exec(out.stdout)![0]
   const port = 20000 + Math.floor(Math.random() * 20000)
   child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'server.ts')], {
-    env: { ...process.env, PORT: String(port), LOGGUBER_DB: db, CONSOLE_SECRET: 'sec', BOOTSTRAP_ADMIN: 'off', GEOIP: 'off', LOKI_URL: 'http://127.0.0.1:1' },
+    env: { ...process.env, PORT: String(port), LOGGUBER_DB: db, CONSOLE_SECRET: 'sec', BOOTSTRAP_ADMIN: 'off', GEOIP: 'off', LOKI_URL: 'http://127.0.0.1:1', ...extraEnv },
     stdio: 'ignore',
   })
   for (let i = 0; i < 100; i++) {
@@ -104,5 +104,17 @@ describe('the gateway', () => {
     await g.settle()
     expect(a1.frames[2]).toEqual({ t: 'config', levels: {} })
     for (const c of [a1, a2, w]) c.ws.close()
+  }, 30_000)
+})
+
+describe('a reload that never arrives', () => {
+  it('the gateway re-reads the levels on its own and sends the change', async () => {
+    const g = await gateway({ LEVELS_RECHECK_MS: '200' })
+    const a = await g.connect('api')
+    g.set('api', 'error', null)
+    // No reload: the console's call was lost.
+    await new Promise((r) => setTimeout(r, 1000))
+    expect(a.frames.slice(1)).toEqual([{ t: 'config', levels: { send: 'error' } }])
+    a.ws.close()
   }, 30_000)
 })

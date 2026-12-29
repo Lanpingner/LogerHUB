@@ -77,6 +77,39 @@ const connOf = new WeakMap<WebSocket, Conn>()
  *  they changed. */
 const levelsSent = new WeakMap<WebSocket, string>()
 
+/**
+ * Sends `config` to each open connection whose service's levels differ from what it was
+ * last told, reading each service's levels once. Run on every reload, and on a timer too:
+ * a reload the console could not deliver (the gateway restarting, say) must not leave
+ * long-lived hosts on old levels until they happen to reconnect. Returns how many got one.
+ */
+function pushLevels(): number {
+  let configured = 0
+  const byService = new Map<string, string>()
+  for (const sockets of liveByKeyId.values()) {
+    for (const ws of sockets) {
+      const c = connOf.get(ws)
+      if (!c || ws.readyState !== ws.OPEN) continue
+      let now = byService.get(c.service)
+      if (now === undefined) {
+        try { now = JSON.stringify(store.serviceLevels(c.service)) } catch (e) {
+          store.logError(c.keyId, 'levels_read_failed', String(e))
+          continue
+        }
+        byService.set(c.service, now)
+      }
+      if (levelsSent.get(ws) === now) continue
+      try { ws.send('{"t":"config","levels":' + now + '}') } catch { continue }
+      levelsSent.set(ws, now)
+      configured++
+    }
+  }
+  return configured
+}
+const LEVELS_RECHECK_MS = Number(process.env.LEVELS_RECHECK_MS ?? 15_000)
+const levelsTimer = setInterval(() => { try { pushLevels() } catch {} }, LEVELS_RECHECK_MS > 0 ? LEVELS_RECHECK_MS : 15_000)
+levelsTimer.unref?.()
+
 /** Constant-time compare for the console's shared secret. Never accepted from a
  *  query string: URLs land in proxy and access logs. */
 function consoleSecretOk(header: string | string[] | undefined): boolean {
@@ -427,28 +460,7 @@ const server = createServer((req, res) => {
         closed++
       }
     }
-    // Levels the console changed: one config frame to each open connection of the service
-    // whose levels differ from what it was last told. Read once per service.
-    let configured = 0
-    const byService = new Map<string, string>()
-    for (const sockets of liveByKeyId.values()) {
-      for (const ws of sockets) {
-        const c = connOf.get(ws)
-        if (!c || ws.readyState !== ws.OPEN) continue
-        let now = byService.get(c.service)
-        if (now === undefined) {
-          try { now = JSON.stringify(store.serviceLevels(c.service)) } catch (e) {
-            store.logError(c.keyId, 'levels_read_failed', String(e))
-            continue
-          }
-          byService.set(c.service, now)
-        }
-        if (levelsSent.get(ws) === now) continue
-        try { ws.send('{"t":"config","levels":' + now + '}') } catch { continue }
-        levelsSent.set(ws, now)
-        configured++
-      }
-    }
+    const configured = pushLevels()
     return json(res, 200, { closed, configured })
   }
 

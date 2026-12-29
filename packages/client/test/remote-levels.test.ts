@@ -177,3 +177,19 @@ describe('print level, where the host chose no output', () => {
     expect(lines.some((l) => l.includes('to stderr'))).toBe(true)
   })
 })
+
+describe('print level, where the host already prints', () => {
+  it('stays on stdout, the stream the host chose by default', async () => {
+    notices()
+    const stdout: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation(((s: string | Uint8Array) => { stdout.push(String(s)); return true }) as typeof process.stdout.write)
+    const g = await gateway({ hello: { levels: { print: 'info' } } })
+    const log = createLogger({ ...base, url: g.url, console: { enabled: true, color: false } })
+    closeables.push(log)
+    await waitFor(() => g.conns.length === 1)
+    await sleep(50)
+    log.warn('still on stdout')
+    await log.flush()
+    expect(stdout.some((l) => l.includes('still on stdout'))).toBe(true)
+  })
+})
