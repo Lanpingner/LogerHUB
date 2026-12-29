@@ -2,6 +2,8 @@
 
 import { useState, useTransition } from 'react'
 import Box from '@mui/material/Box'
+import MenuItem from '@mui/material/MenuItem'
+import Select from '@mui/material/Select'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { LEVELS, type ServiceLevels as Levels } from '@logguber/shared'
 import { setServiceLevelsAction } from '../app/actions'
@@ -84,12 +86,19 @@ function Row({ service, levels }: { service: string; levels: Levels }) {
   )
 }
 
+/** The console's own dropdown (MUI), as on the Management page: drawn by the page, so it
+ *  looks the same in every browser. */
 function Choice({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   return (
-    <Box component="select" aria-label={label} value={value} onChange={(e: React.ChangeEvent<HTMLSelectElement>) => onChange(e.target.value)}
-      sx={{ background: C.bg, border: '1px solid ' + C.border, borderRadius: '4px', color: value ? C.text : C.muted, fontSize: 12, px: 0.75, py: 0.4, minWidth: 150 }}>
-      <option value="">set on the host</option>
-      {LEVELS.map((l) => <option key={l} value={l}>{l} and above</option>)}
-    </Box>
+    <Select
+      value={value}
+      displayEmpty
+      onChange={(e) => onChange(String(e.target.value))}
+      inputProps={{ 'aria-label': label }}
+      sx={{ height: 28, fontSize: 12, minWidth: 170, color: value ? C.text : C.muted }}
+    >
+      <MenuItem value="" sx={{ fontSize: 12, color: C.muted }}>set on the host</MenuItem>
+      {LEVELS.map((l) => <MenuItem key={l} value={l} sx={{ fontSize: 12 }}>{l} and above</MenuItem>)}
+    </Select>
   )
 }
