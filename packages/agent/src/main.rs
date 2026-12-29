@@ -1,4 +1,8 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use logerhub_agent::config::{DEFAULT_SINK_CONFIG, SinkConfig};
+use logerhub_agent::sink;
 
 const USAGE: &str = "\
 usage:
@@ -9,12 +13,52 @@ usage:
   logerhub-agent ban sync [--config <sink.toml>]
 ";
 
+/// `--name value` pairs and bare `--flag`s, by hand: four subcommands do not need a parser.
+pub struct Args {
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn value(&self, name: &str) -> Option<String> {
+        self.rest.iter().position(|a| a == name).and_then(|i| self.rest.get(i + 1)).cloned()
+    }
+    fn flag(&self, name: &str) -> bool {
+        self.rest.iter().any(|a| a == name)
+    }
+    fn config(&self) -> PathBuf {
+        self.value("--config").unwrap_or_else(|| DEFAULT_SINK_CONFIG.into()).into()
+    }
+}
+
+fn usage() -> ExitCode {
+    eprint!("{USAGE}");
+    ExitCode::from(2)
+}
+
+fn fail(e: impl std::fmt::Display) -> ExitCode {
+    eprintln!("logerhub-agent: {e}");
+    ExitCode::from(1)
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        _ => {
-            eprint!("{USAGE}");
-            ExitCode::from(2)
+    let mut all: Vec<String> = std::env::args().skip(1).collect();
+    if all.is_empty() {
+        return usage();
+    }
+    let command = all.remove(0);
+    let args = Args { rest: all };
+    match command.as_str() {
+        "sink" => match SinkConfig::load(&args.config()) {
+            Ok(cfg) => sink::run_sink(cfg, args.flag("--from-start")).map_or_else(fail, |()| ExitCode::SUCCESS),
+            Err(e) => fail(e),
+        },
+        "pipe" => {
+            let Some(source) = args.value("--source") else { return usage() };
+            match SinkConfig::load(&args.config()) {
+                Ok(cfg) => sink::run_pipe(&cfg, &source, std::io::BufReader::new(std::io::stdin())).map_or_else(fail, |()| ExitCode::SUCCESS),
+                Err(e) => fail(e),
+            }
         }
+        _ => usage(),
     }
 }
