@@ -127,9 +127,11 @@ describe('edgeOverview', () => {
     expect(o.geo).toEqual({ mode: 'dbip', loaded: true, version: '2026-12' })
   })
 
-  test('signal queries are range queries at 60 s steps ending at the current minute', async () => {
+  test('signal queries are range queries at 60 s steps, counting the minute in progress', async () => {
+    // 25 s into a minute: the last point is the end of this minute, so lines from the last
+    // 25 s count now rather than a minute from now.
     const urls = fakeLoki(withFlood)
-    await edgeOverview(15, { nowMs: NOW + 25_000, env: {} })
+    await edgeOverview(15, { nowMs: NOW - 35_000, env: {} })
     const range = urls.map((u) => new URL(u)).filter((u) => u.pathname.endsWith('/query_range') && isPerIp1m(u.searchParams.get('query') ?? ''))
     expect(range).toHaveLength(1)
     expect(range[0].searchParams.get('step')).toBe('60')

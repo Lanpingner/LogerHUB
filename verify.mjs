@@ -91,6 +91,9 @@ const loki = createServer((req, res) => {
   // real Loki reaches with `| json instance="dims.instance"`.
   const labelOf = (st, value, name) => {
     if (st.stream[name] !== undefined) return st.stream[name]
+    // Structured metadata groups like a label in real Loki: `sum by (ip, instance)` over
+    // proxy lines reads the gateway's promoted `ip`, not anything in the body.
+    if (value[2]?.[name] !== undefined) return value[2][name]
     try {
       const body = JSON.parse(value[1])
       const v = body?.dims?.[name]
@@ -108,6 +111,13 @@ const loki = createServer((req, res) => {
     // A metric query on query_range returns a matrix, not streams. The
     // Instances page uses one to find the last bucket each instance reported in.
     if (isMetricQuery(rqQuery)) {
+      // A look back past the data (the Edge page's hourly baseline uses `offset`): this
+      // harness has no history, so it answers as a fresh Loki would, with nothing.
+      if (/\boffset\b/.test(rqQuery)) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ status: 'success', data: { resultType: 'matrix', result: [] } }))
+        return
+      }
       const params = new URL(req.url, 'http://x').searchParams
       const step = Math.max(1, Number(params.get('step')) || 60)
       const endSec = Math.floor(Number(params.get('end') ?? Date.now() * 1e6) / 1e9)
@@ -245,6 +255,8 @@ console.log('seeded operator and key')
 // --- gateway and console --------------------------------------------------
 run('node', ['--experimental-strip-types', 'apps/ingest/src/server.ts'], {
   PORT: String(GW_PORT), LOGGUBER_DB: DB, LOKI_URL: 'http://127.0.0.1:' + LOKI_PORT, CONSOLE_SECRET,
+  // MaxMind's test database: a few made-up records, among them 81.2.69.142 in London.
+  GEOIP: 'file:' + resolve('apps/ingest/test/fixtures/GeoIP2-City-Test.mmdb'),
 }, 'gw')
 
 // `next start` refuses an `output: 'standalone'` build, which is what this
@@ -276,6 +288,8 @@ run('node', ['apps/web/server.js'], {
   INGEST_INTERNAL_URL: 'http://127.0.0.1:' + GW_PORT,
   CONSOLE_SECRET, SESSION_SECRET, NODE_ENV: 'production',
   PORT: String(WEB_PORT), HOSTNAME: '127.0.0.1',
+  // Low enough that the edge leg's 120 lines in a minute are a flood.
+  EDGE_FLOOD_PER_MIN: '50',
 }, 'web', STANDALONE)
 
 await until(async () => (await fetch('http://127.0.0.1:' + GW_PORT + '/health')).ok, 'gateway')
@@ -971,6 +985,48 @@ if (cargoRan) {
   )
   await page('/edge', ['Edge'])
   await page('/bans', ['Bans'])
+
+  // --- the map and attacks: a located flood, then a ban that does not stop it ------------
+  // After the counts above, which these lines would move. 81.2.69.142 is London in the test
+  // database; 120 lines in one minute is a flood at EDGE_FLOOD_PER_MIN=50.
+  let flood = ''
+  for (let i = 0; i < 120; i++) flood += `81.2.69.142 - - [${clf()}] "GET /api/items HTTP/1.1" 200 64 "-" "flood/1.0"\n`
+  appendFileSync(access, flood)
+  await until(async () => (await search('kind:proxy ip:81.2.69.142')).length >= 120, 'the flood lines')
+  // A jail that does not cover HTTP: the operator's rule is that this is still going on.
+  const banned = spawnSync(AGENT, ['ban', '--jail', 'sshd', '--ip', '81.2.69.142', '--action', 'ban', '--restored', '0', '--config', `${A}/sink-a.toml`])
+  if (banned.status !== 0) throw new Error('ban exited ' + banned.status + ': ' + banned.stderr)
+  await until(async () => (await search('kind:ban ip:81.2.69.142')).length >= 1, 'the flood ban')
+
+  await api('/api/search?range=24h&limit=500&q=' + encodeURIComponent('country:GB'), (b) => {
+    const rows = b.rows ?? []
+    const missing = []
+    if (rows.filter((r) => r.kind === 'proxy').length < 120) missing.push('country:GB found ' + rows.length + ' rows, wanted the 120 flood lines')
+    if (!rows.every((r) => r.country === 'GB')) missing.push('a country:GB row without country GB')
+    return missing
+  })
+  // The overview caches for 10 s; wait for one built after the ban landed.
+  let edge
+  await until(async () => {
+    edge = await getJson('/api/edge?range=15m')
+    return edge.attacks?.some((a) => a.source === '81.2.69.142' && a.targets?.some((t) => t.ban))
+  }, 'the flood and its ban in /api/edge', 30000)
+  await api('/api/edge?range=15m', (o) => {
+    const missing = []
+    if (o.geo?.mode !== 'file' || o.geo?.loaded !== true) missing.push('geo=' + JSON.stringify(o.geo))
+    const london = (o.locations ?? []).find((l) => l.country === 'GB' && l.city === 'London')
+    if (!london) missing.push('no London location')
+    const a = (o.attacks ?? []).find((x) => x.source === '81.2.69.142')
+    if (!a) missing.push('no attack from 81.2.69.142')
+    else {
+      if (a.kind !== 'flood') missing.push('kind=' + a.kind + ', wanted flood')
+      if (a.status !== 'ongoing') missing.push('banned in sshd but still sending must be going on, got ' + a.status)
+      if (!(a.note ?? '').startsWith('banned in sshd')) missing.push('note=' + a.note)
+      if (london && london.attackId !== a.id) missing.push('London is not marked as the attacker')
+    }
+    return missing
+  })
+  await page('/edge', ['Edge'])
 } else {
   checks.push({ path: 'edge agent (skipped: cargo is missing)', status: 200, ok: true, missing: [] })
 }

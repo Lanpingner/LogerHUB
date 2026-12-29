@@ -55,6 +55,19 @@ services:
       # feeds interpolation. Without this line, setting COOKIE_INSECURE=1 in
       # .env looks like it worked and changes nothing.
       COOKIE_INSECURE: ${COOKIE_INSECURE:-}
+      # The Edge page's attack thresholds (README, "The world map and attacks"). Empty
+      # means the default.
+      EDGE_FLOOD_PER_MIN: ${EDGE_FLOOD_PER_MIN:-}
+      EDGE_FLOOD_FACTOR: ${EDGE_FLOOD_FACTOR:-}
+      EDGE_NETWORK_MIN_ADDRESSES: ${EDGE_NETWORK_MIN_ADDRESSES:-}
+      EDGE_SCAN_404: ${EDGE_SCAN_404:-}
+      EDGE_GUESS_AUTH: ${EDGE_GUESS_AUTH:-}
+      EDGE_THROTTLED: ${EDGE_THROTTLED:-}
+      EDGE_FLEET_MIN: ${EDGE_FLEET_MIN:-}
+      EDGE_ATTEMPTS: ${EDGE_ATTEMPTS:-}
+      EDGE_QUIET_MIN: ${EDGE_QUIET_MIN:-}
+      EDGE_PROBE_PATHS: ${EDGE_PROBE_PATHS:-}
+      EDGE_IGNORE_CIDRS: ${EDGE_IGNORE_CIDRS:-}
     volumes:
       # Same file as the gateway: SQLite needs a shared filesystem, which is why
       # these two services must stay on one host.

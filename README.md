@@ -404,6 +404,59 @@ lines (`kind:proxy`) and fail2ban bans (`kind:ban`), which appear on the **Edge*
 gateway outage costs delay, not lines. `ip:203.0.113.7` shows what one address did at the
 edge and every ban it got, on every host. Setup is in `packages/agent/README.md`.
 
+#### The world map and attacks
+
+The **Edge** page opens with the attacks going on, then a live world map. The map shows
+where visitors come from, the lines to the proxy that served each one, attackers in amber
+and banned addresses in red. Below it are the top countries, and every site with the
+backend behind it. The page refreshes every 10 seconds. `country:GB` and
+`host:shop.example` work as search terms.
+
+**Locations come from an IP database the gateway keeps itself.** No visitor address
+leaves the server; only the database comes in.
+
+| `GEOIP` (gateway) | What it does |
+|---|---|
+| `dbip` (default) | Downloads DB-IP's free City Lite database into `/data/geoip`, at startup and then once a day. A new file appears monthly. This is the gateway's only outbound connection. |
+| `file:/path/to.mmdb` | Uses a database you supply and never downloads. Mount it into the container. A MaxMind GeoLite2-City file works too. |
+| `off` | No lookups. Lines are stored without a location. |
+
+The database costs about 130 MB of the gateway's memory. Lines stored before it loaded
+have no location. The map credits "IP geolocation by DB-IP", which DB-IP's licence
+(CC BY 4.0) requires.
+
+**Six kinds of attack are detected from the store's own counts**, over every line rather
+than a sample:
+
+| Kind | Fires when | Setting (web), default |
+|---|---|---|
+| Flood | one address sends more than N requests a minute, and more than F times its own average over the hour before | `EDGE_FLOOD_PER_MIN=300`, `EDGE_FLOOD_FACTOR=10` |
+| Flood (network) | one /24 (IPv4) or /64 (IPv6) passes the same N, from at least 10 addresses | `EDGE_NETWORK_MIN_ADDRESSES=10` |
+| Scanning | 50 or more 404s in 5 minutes, or 3 requests to paths like `/.env`, `/.git/` or `/wp-login.php` | `EDGE_SCAN_404=50`, `EDGE_PROBE_PATHS` |
+| Password guessing | 20 or more 401/403 answers on one path in 5 minutes | `EDGE_GUESS_AUTH=20` |
+| Throttled | 50 or more 429s, or nginx's own 503s, in 5 minutes | `EDGE_THROTTLED=50` |
+| fail2ban attempts | 5 or more matched attempts for one address in one jail in 15 minutes | `EDGE_ATTEMPTS=5` |
+
+An address attacking two or more proxies is marked **across the fleet**. An address sending
+100 requests in 5 minutes to each of two proxies is listed even with no other signal
+(`EDGE_FLEET_MIN=100`). Private addresses are never attackers, and nor are the networks you
+list in `EDGE_IGNORE_CIDRS`, such as your own monitors.
+
+**Each attack is going on, banned, or stopped.** It is stopped once its signal has been
+quiet for `EDGE_QUIET_MIN=5` minutes. A ban turns an attack red only once the requests
+stop. An address banned in a jail that doesn't block web traffic, such as `sshd`, and still
+sending stays **going on**, with "banned in sshd at 10:42, still sending requests". The
+page never reports an attack as handled while requests keep arriving.
+
+What the page can't see: connection floods that never become a logged request (SYN floods,
+slowloris). That needs the firewall. It also can't see `host` and `upstream` for Apache's
+default `combined` format, which records neither.
+
+The Edge page's queries group by visitor address. `deploy/loki.yaml` therefore raises Loki's
+`max_query_series` from 1000 to 10000, so the counts stay exact during a big attack. If
+Loki still refuses a query, only the section that needed it says "Too many addresses to
+count exactly".
+
 ## The things worth knowing
 
 **An outage costs delay, not logs.** When the gateway is unreachable the client

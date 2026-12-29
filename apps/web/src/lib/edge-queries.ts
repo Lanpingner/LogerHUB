@@ -154,7 +154,10 @@ export async function edgeOverview(
 ): Promise<EdgeOverview> {
   const env = opts.env ?? process.env
   const cfg = attackConfig(env)
-  const nowMs = Math.floor((opts.nowMs ?? Date.now()) / 60_000) * 60_000
+  // The end of the minute in progress, so its lines count now. Loki puts each step's count
+  // at the step's end; ending at the last whole minute left a flood unseen for up to a
+  // minute after it began.
+  const nowMs = Math.ceil((opts.nowMs ?? Date.now()) / 60_000) * 60_000
   const attackMinutes = Math.min(minutes, ATTACK_WINDOW_MAX)
   const startMs = nowMs - attackMinutes * 60_000
   const partial = new Set<Section>()

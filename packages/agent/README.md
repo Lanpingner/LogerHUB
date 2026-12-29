@@ -23,6 +23,11 @@ oldest lines are pruned, and the next batch reports how many.
 
 In the console, proxy lines show up on **Edge** and bans on **Bans**. Search with
 `ip:203.0.113.7` to see everything one address did at the edge, and every ban it got.
+The Edge page also shows a world map and the attacks going on. That part needs nothing
+from the agent: the gateway looks visitors up. The root README's "The world map and
+attacks" has the settings. Locations need the visitor's address, and only the JSON
+`log_format` below records the site (`host`) and backend (`upstream`) for the map's
+"Sites and backends".
 
 ## Build
 
