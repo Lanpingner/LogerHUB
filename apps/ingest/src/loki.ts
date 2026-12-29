@@ -91,6 +91,8 @@ export const METADATA_FROM_META = {
  */
 const ALWAYS_PROMOTED_DIMS = ['trace_id', 'task_id', 'request_id', 'instance', 'api_key_id'] as const
 
+const GEO_KEYS = ['country', 'city', 'loc'] as const
+
 function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string, sourceLoc?: string): Record<string, string> {
   const out: Record<string, string> = {}
   // First, so it survives the metadata ceilings below: a sender can push the
@@ -103,6 +105,9 @@ function structuredMetadata(e: LogEntry, extra: string[], sourceIp?: string, sou
     if (typeof v === 'string' && v) out[k] = v
   }
   if (e.kind) out.kind = e.kind
+  // Location is the gateway's own lookup and nothing else: a dimension an operator
+  // happened to name `country` would otherwise let a sender place its lines anywhere.
+  for (const k of GEO_KEYS) delete out[k]
   for (const [section, keys] of Object.entries(METADATA_FROM_META)) {
     const from = (e.meta as Record<string, unknown> | undefined)?.[section]
     if (from === null || typeof from !== 'object') continue

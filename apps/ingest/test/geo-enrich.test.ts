@@ -108,6 +108,15 @@ describe('promotion', () => {
     expect(JSON.parse(seen[0][1])._source_loc).toBe('51.5,-0.1')
   })
 
+  it('a dimension named country cannot stand in for the location', async () => {
+    const seen = captureFetch()
+    const e = { ...proxy('10.0.0.1'), dims: { country: 'XX', city: 'Forged', loc: '1.0,1.0' } } as LogEntry
+    await pushToLoki(enrichGeo([e], lookup), 'edge-nginx', 'prod', { url: 'http://loki', metadataKeys: ['country', 'city', 'loc'] })
+    expect(seen[0][2].country).toBeUndefined()
+    expect(seen[0][2].city).toBeUndefined()
+    expect(seen[0][2].loc).toBeUndefined()
+  })
+
   it('a sender cannot forge _source_loc in the line', async () => {
     const seen = captureFetch()
     await pushToLoki([proxy('81.2.69.142', { _source_loc: '1.0,1.0' })], 'edge-nginx', 'prod', { url: 'http://loki', metadataKeys: [] })

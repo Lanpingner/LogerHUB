@@ -218,3 +218,20 @@ describe('edge fields', () => {
     expect(compile(q(text)).logql).toContain(logql)
   })
 })
+
+describe('country in the live view', () => {
+  const q = (s: string) => parse(s).query
+  const cand = (meta: Record<string, unknown>, dims: Record<string, string> = {}): Candidate => ({
+    service: 'edge-nginx', env: 'prod', level: 'info', msg: 'GET /', dims, meta: { kind: 'proxy', ...meta },
+  })
+
+  test('matches the location the gateway stamped', () => {
+    expect(matches(cand({ geo: { country: 'GB' }, proxy: { ip: '81.2.69.142' } }), q('country:GB'))).toBe(true)
+  })
+
+  test('ignores a country a sender put in its dims or its proxy section', () => {
+    expect(matches(cand({ proxy: { ip: '81.2.69.142', country: 'GB' } }), q('country:GB'))).toBe(false)
+    expect(matches(cand({ proxy: { ip: '81.2.69.142' } }, { country: 'GB' }), q('country:GB'))).toBe(false)
+    expect(matches(cand({ geo: { country: 'NO' }, proxy: { country: 'GB' } }, { country: 'GB' }), q('country:GB'))).toBe(false)
+  })
+})

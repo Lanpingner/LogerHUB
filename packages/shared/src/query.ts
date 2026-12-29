@@ -323,6 +323,13 @@ function fieldValue(c: Candidate, field: FieldName): string | undefined {
     const v = (c.meta as Record<string, unknown>)[name]
     return v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : undefined
   }
+  // Location is the gateway's alone: it writes `meta.geo` and drops any a sender sent.
+  // Read only there, never from dims or a kind's section, which the sender controls —
+  // otherwise `country:` would match a forged value live while missing the real one.
+  if (spec.label === 'country') {
+    const v = section('geo')?.country
+    return typeof v === 'string' ? v : undefined
+  }
   // Every kind's section, from the one table that lists them: an entry has one of
   // them and never two, so the order between them is arbitrary. Iterating rather
   // than naming them is what stops a new kind from being searchable server-side
