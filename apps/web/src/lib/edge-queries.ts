@@ -1,6 +1,6 @@
 import { locKey, type GeoStatus } from '@logguber/shared'
 import { attackConfig, type AttackConfig } from './attack-config'
-import { detectAttacks, networkOf, type Attack, type BanEvent, type Series, type Signals, type Status } from './attacks'
+import { detectAttacks, networkOf, type Attack, type BanEvent, type Series, type SignalName, type Signals, type Status } from './attacks'
 import { BAN_QUERY, banSummary } from './edge'
 import { searchLogs } from './server-queries'
 import type { LogRow } from './types'
@@ -20,6 +20,9 @@ const PROXY = '{service=~".+"} | kind="proxy"'
 const BAN = '{service=~".+"} | kind="ban"'
 const TOP = 2000
 const MAX_LOCATIONS = 300
+/** Sites kept per query. `host` is the visitor's Host header, so a scanner sending random
+ *  ones must not be able to push the sites queries past Loki's series limit. */
+const SITES = 200
 const ATTACK_WINDOW_MAX = 1440
 /** One Loki query; a slow one costs its section, not the page. */
 const LOKI_TIMEOUT_MS = 20_000
@@ -58,7 +61,7 @@ export interface EdgeOverview {
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** The per-minute counts the detector reads, as LogQL. Exported so tests can pin them. */
-export function signalQueries(cfg: AttackConfig): Record<keyof Signals, string> {
+export function signalQueries(cfg: AttackConfig): Record<SignalName, string> {
   const ip = PROXY + ' | ip!=""'
   // IPv4 to its /24 and an uncompressed IPv6 address to its /64, inside Loki, so networks
   // are grouped before `topk` ranks them: a network spread over many quiet addresses
@@ -75,14 +78,18 @@ export function signalQueries(cfg: AttackConfig): Record<keyof Signals, string> 
   const n = (v: number) => String(v)
   return {
     perIp1m: top('sum by (ip, instance) (count_over_time(' + ip + ' [1m])) > ' + n(cfg.floodPerMin)),
-    baselinePerMin: top('sum by (ip, instance) (count_over_time(' + ip + ' [1h] offset 1m))') + ' / 60',
+    // Only for addresses over the floor this minute: the baseline exists to judge those,
+    // and unfiltered it is every visitor of the day, which a busy site's 24 h window
+    // pushes past the series limit.
+    baselinePerMin: top('sum by (ip, instance) (count_over_time(' + ip + ' [1h] offset 1m))') + ' / 60 and on (ip, instance) (sum by (ip, instance) (count_over_time(' + ip + ' [1m])) > ' + n(cfg.floodPerMin) + ')',
     perNet1m: top('sum by (net, instance) (count_over_time(' + net + ' [1m])) > ' + n(cfg.floodPerMin)),
     netAddresses: top('count by (net, instance) (sum by (net, ip, instance) (count_over_time(' + net + ' [1m]))) >= ' + n(cfg.networkMinAddresses)),
     notFound5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="404" [5m])) >= ' + n(cfg.scan404)),
     probe5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | path=~`' + probe + '` [5m])) >= 3'),
     auth5m: top('sum by (ip, instance, path) (count_over_time(' + ip + ' | status=~"401|403" [5m])) >= ' + n(cfg.guessAuth)),
     throttled5m: top('sum by (ip, instance) (count_over_time(' + ip + ' | status="429" or (status="503" and upstream="") [5m])) >= ' + n(cfg.throttled)),
-    perIp5m: top('sum by (ip, instance) (count_over_time(' + ip + ' [5m]))'),
+    // Only for addresses seen on two or more proxies: that is all "across the fleet" asks.
+    perIp5m: top('sum by (ip, instance) (count_over_time(' + ip + ' [5m])) and on (ip) (count by (ip) (sum by (ip, instance) (count_over_time(' + ip + ' [5m]))) >= 2)'),
     attempts15m: top('sum by (ip, instance, jail) (count_over_time(' + BAN + ' | action="found" | ip!="" [15m])) >= ' + n(cfg.attempts)),
   }
 }
@@ -167,21 +174,27 @@ export async function edgeOverview(
   }
 
   const q = signalQueries(cfg)
-  const names = Object.keys(q) as (keyof Signals)[]
+  const names = Object.keys(q) as SignalName[]
 
   const [signals, bansOutcome, geo, locRows, unlocated, countryRows, siteRows, site5xx, siteP95, proxyRows, reqTotal, visitorCount] = await Promise.all([
-    // Each signal on its own: one Loki refuses leaves the other five kinds working.
-    Promise.all(names.map((n) => safe('attacks', [] as Series[], async () => toSeries(await range(q[n], startMs, nowMs)))))
-      .then((results) => Object.fromEntries(names.map((n, i) => [n, results[i]])) as unknown as Signals),
+    // Each signal on its own: one Loki refuses leaves the other kinds working, and the
+    // detector is told which are missing rather than handed an empty answer.
+    Promise.all(names.map(async (n) => {
+      try { return { n, series: toSeries(await range(q[n], startMs, nowMs)), ok: true } }
+      catch { partial.add('attacks'); return { n, series: [] as Series[], ok: false } }
+    })).then((results) => ({
+      ...(Object.fromEntries(results.map((r) => [r.n, r.series])) as unknown as Signals),
+      unavailable: results.filter((r) => !r.ok).map((r) => r.n),
+    })),
     // An hour before the window too, so a ban made just before an attack began is seen.
     searchLogs({ q: BAN_QUERY, minutes: attackMinutes + 60, limit: 2000, startMs: startMs - 3_600_000, endMs: nowMs + 60_000 }),
     geoStatus(env),
     safe('map', [] as Vector, () => instant('sum by (loc, country, city, instance) (count_over_time(' + PROXY + ' | loc!="" ' + R + '))', nowMs)),
     safe('map', [] as Vector, () => instant('sum(count_over_time(' + PROXY + ' | loc="" ' + R + '))', nowMs)),
     safe('countries', [] as Vector, () => instant('sum by (country) (count_over_time(' + PROXY + ' | country!="" ' + R + '))', nowMs)),
-    safe('sites', [] as Vector, () => instant('sum by (instance, host, upstream) (count_over_time(' + PROXY + ' ' + R + '))', nowMs)),
-    safe('sites', [] as Vector, () => instant('sum by (instance, host, upstream) (count_over_time(' + PROXY + ' | status=~"5.." ' + R + '))', nowMs)),
-    safe('sites', [] as Vector, () => instant('quantile_over_time(0.95, ' + PROXY + ' | duration_ms!="" | unwrap duration_ms ' + R + ') by (instance, host, upstream)', nowMs)),
+    safe('sites', [] as Vector, () => instant('topk(' + SITES + ', sum by (instance, host, upstream) (count_over_time(' + PROXY + ' ' + R + ')))', nowMs)),
+    safe('sites', [] as Vector, () => instant('topk(' + SITES + ', sum by (instance, host, upstream) (count_over_time(' + PROXY + ' | status=~"5.." ' + R + ')))', nowMs)),
+    safe('sites', [] as Vector, () => instant('topk(' + SITES + ', quantile_over_time(0.95, ' + PROXY + ' | duration_ms!="" | unwrap duration_ms ' + R + ') by (instance, host, upstream))', nowMs)),
     safe('map', [] as Vector, () => instant('sum by (instance, source_loc) (count_over_time(' + PROXY + ' ' + R + '))', nowMs)),
     safe('totals', [] as Vector, () => instant('sum(count_over_time(' + PROXY + ' ' + R + '))', nowMs)),
     safe('totals', [] as Vector, () => instant('count(sum by (ip) (count_over_time(' + PROXY + ' | ip!="" ' + R + ')))', nowMs)),
@@ -244,7 +257,8 @@ export async function edgeOverview(
   }
   for (const l of byLoc.values()) l.bannedNow = bannedLocs.has(l.loc)
   const all = [...byLoc.values()].sort((a, b) => b.requests - a.requests)
-  const locations = all.filter((l, i) => i < MAX_LOCATIONS || l.attackId)
+  // Past the cap, only attackers that still matter: a stopped scanner is not worth a dot.
+  const locations = all.filter((l, i) => i < MAX_LOCATIONS || (l.attackId && l.status !== 'stopped'))
 
   // Proxies: each at the place its agent most often connects from.
   const proxyBest = new Map<string, { n: number; loc?: string }>()

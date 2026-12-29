@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
-import { attackLabel, countryName, countryShade, dotColour, dotRadius, lineWidth } from '../src/lib/edge-map'
+import { attackLabel, countryName, countryShade, dotColour, dotRadius, lineWidth, mapNotice, siteQuery, staleNotice, totalValue, visibleAttacks } from '../src/lib/edge-map'
+import type { EdgeOverview } from '../src/lib/edge-queries'
 import type { Attack } from '../src/lib/attacks'
 import type { MapLocation } from '../src/lib/edge-queries'
 
@@ -77,4 +78,50 @@ describe('attackLabel', () => {
 test('countryName', () => {
   expect(countryName('GB')).toBe('United Kingdom')
   expect(countryName('ZZ-not')).toBe('ZZ-not')
+})
+
+const overview = (over: Partial<EdgeOverview> = {}): EdgeOverview => ({
+  geo: { mode: 'dbip', loaded: true }, totals: { requests: 5, visitors: 1, countries: 1, ongoing: 0, bannedNow: 0 },
+  attacks: [], attacksWindowMinutes: 15, locations: [], omittedLocations: 0, unlocatedRequests: 0, proxies: [],
+  countries: [], sites: [], partial: [], ...over,
+})
+
+describe('notices', () => {
+  test('the map says when its query was refused', () => {
+    expect(mapNotice(overview({ partial: ['map'] }))).toBe('Too many addresses to count exactly — some places may be missing from the map')
+    expect(mapNotice(overview())).toBeUndefined()
+  })
+  test('the map explains a database that is off or not loaded yet', () => {
+    expect(mapNotice(overview({ geo: { mode: 'off', loaded: false } }))).toBe('Location lookup is turned off')
+    expect(mapNotice(overview({ geo: { mode: 'dbip', loaded: false } }))).toMatch(/^Locations appear once the IP database has downloaded/)
+  })
+  test('totals show a dash, not 0, when their query failed', () => {
+    expect(totalValue(overview({ partial: ['totals'] }), 'requests')).toBe('—')
+    expect(totalValue(overview(), 'requests')).toBe('5')
+    expect(totalValue(overview({ partial: ['attacks'], totals: { requests: 5, visitors: 1, countries: 1, ongoing: 3, bannedNow: 2 } }), 'ongoing')).toBe('3')
+  })
+  test('stale data says since when', () => {
+    expect(staleNotice({ isError: true, errorUpdatedAt: NOW, dataUpdatedAt: NOW - 60_000 })).toMatch(/^Live data unavailable since /)
+    expect(staleNotice({ isError: false, errorUpdatedAt: 0, dataUpdatedAt: NOW })).toBeUndefined()
+  })
+})
+
+describe('visibleAttacks', () => {
+  const mk = (n: number, status: Attack['status']) => Array.from({ length: n }, (_, i) => attack({ id: status + i, status }))
+  test('every attack going on or banned, and at most 20 stopped', () => {
+    const v = visibleAttacks([...mk(3, 'ongoing'), ...mk(2, 'banned'), ...mk(50, 'stopped')])
+    expect(v.shown).toHaveLength(25)
+    expect(v.hiddenStopped).toBe(30)
+  })
+})
+
+describe('siteQuery', () => {
+  test('plain names become terms', () => {
+    expect(siteQuery({ instance: 'web-01', host: 'shop.example', upstream: null, requests: 1, s5xx: 0 })).toBe('kind:proxy instance:web-01 host:shop.example')
+  })
+  test('a host with spaces, wildcards or quotes is left out rather than searched wrongly', () => {
+    for (const host of ['evil *.com', 'a b', 'x"y', 'x)y']) {
+      expect(siteQuery({ instance: 'web-01', host, upstream: null, requests: 1, s5xx: 0 })).toBe('kind:proxy instance:web-01')
+    }
+  })
 })

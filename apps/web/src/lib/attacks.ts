@@ -40,7 +40,13 @@ export interface Signals {
   perIp5m: Series[]
   /** fail2ban `Found` lines per address, `instance` and `jail`. */
   attempts15m: Series[]
+  /** Signals Loki could not answer. A missing baseline must not read as a baseline of 0,
+   *  which would make every busy client a flood. */
+  unavailable?: SignalName[]
 }
+
+/** The names of the count series, without the bookkeeping field. */
+export type SignalName = Exclude<keyof Signals, 'unavailable'>
 
 export interface BanEvent {
   ts: number
@@ -162,10 +168,23 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
 
   // Flood: over the floor and over its own usual rate. No baseline means a new address,
   // which counts as an average of 0 — new and loud is exactly what a flood looks like.
+  //
+  // Once held, a flood stays held while it stays over the floor: its own earlier minutes
+  // raise the trailing hour's average, and without this a steady flood stopped counting
+  // after about seven minutes — and could then read as banned while still sending.
   const baseline = index(s.baselinePerMin, ipKey)
-  for (const x of s.perIp1m) {
+  const floodsKnowable = !s.unavailable?.includes('baselinePerMin')
+  for (const x of floodsKnowable ? s.perIp1m : []) {
     const b = baseline.get(ipKey(x.labels))
-    for (const [t, v] of x.points) if (v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0)) hold('flood', x.labels, t, v)
+    let prevHeld = -Infinity
+    for (const [t, v] of [...x.points].sort((p, q) => p[0] - q[0])) {
+      const fresh = v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0)
+      const sustained = v > cfg.floodPerMin && t - prevHeld <= 60_000
+      if (fresh || sustained) {
+        hold('flood', x.labels, t, v)
+        prevHeld = t
+      }
+    }
   }
   const netAddr = index(s.netAddresses, netKey)
   for (const x of s.perNet1m) {
@@ -260,7 +279,9 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
   const kept = clusters.filter((c) => c[0].network || !c.every(partOfNetworkFlood))
 
   const attacks = kept.map((c) => toAttack(c, bans, perIp5m, nowMs, quietMs))
-  return attacks.sort((a, b) => b.startMs - a.startMs || a.source.localeCompare(b.source))
+  // What needs attention first: going on, then banned, then stopped; newest within each.
+  const rank = { ongoing: 0, banned: 1, stopped: 2 } as const
+  return attacks.sort((a, b) => rank[a.status] - rank[b.status] || b.startMs - a.startMs || a.source.localeCompare(b.source))
 }
 
 function toAttack(c: Episode[], bans: BanEvent[], perIp5m: Map<string, Map<string, Map<number, number>>>, nowMs: number, quietMs: number): Attack {

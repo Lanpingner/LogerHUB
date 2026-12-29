@@ -18,7 +18,7 @@ import { AttackList } from './AttackList'
 import { EdgeSites, EdgeTopCountries } from './EdgePanels'
 import type { EdgeOverview } from '../lib/edge-queries'
 import type { Attack } from '../lib/attacks'
-import { TONE } from '../lib/edge-map'
+import { TONE, siteQuery, staleNotice, totalValue } from '../lib/edge-map'
 
 /** What the reverse proxies in front of the services saw, from the edge agent's
  *  `kind: 'proxy'` lines: traffic per host, the status mix, and who is calling. */
@@ -27,7 +27,7 @@ export function Edge() {
   const [highlight, setHighlight] = useState<string | undefined>()
 
   // The live sections: attacks, map, countries and sites, every 10 s.
-  const { data: overview, dataUpdatedAt } = useQuery<EdgeOverview>({
+  const { data: overview, dataUpdatedAt, isError, errorUpdatedAt } = useQuery<EdgeOverview>({
     queryKey: ['edge', range],
     queryFn: async () => {
       const res = await fetch('/api/edge?range=' + range)
@@ -85,16 +85,26 @@ export function Edge() {
       </Box>
 
       <Box sx={{ flex: 1, overflow: 'auto', p: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
+        {!overview && isError && (
+          <Box role="status" sx={{ border: '1px solid ' + C.warning, color: C.warning, borderRadius: '6px', px: 1.5, py: 1, fontSize: 12, flex: 'none' }}>
+            Could not load the attacks and the map. The tables below come from a separate search.
+          </Box>
+        )}
         {overview && (
           // flex: none — the column scrolls, so these keep their own height instead of
           // being squeezed to fit, which crushed the map to a strip.
-          <Box sx={{ flex: 'none', display: 'flex', flexDirection: 'column', gap: 2 }}>
+          <Box sx={{ flex: 'none', display: 'flex', flexDirection: 'column', gap: 2, '& > :not([role=status])': { opacity: staleNotice({ isError, errorUpdatedAt, dataUpdatedAt }) ? 0.55 : 1 } }}>
+            {staleNotice({ isError, errorUpdatedAt, dataUpdatedAt }) && (
+              <Box role="status" sx={{ border: '1px solid ' + C.warning, color: C.warning, borderRadius: '6px', px: 1.5, py: 1, fontSize: 12 }}>
+                {staleNotice({ isError, errorUpdatedAt, dataUpdatedAt })}
+              </Box>
+            )}
             <Box sx={{ display: 'flex', gap: 3.5, flexWrap: 'wrap', alignItems: 'flex-end' }}>
-              <Stat value={overview.totals.requests} label="requests" />
-              <Stat value={overview.totals.visitors} label="visitor addresses" />
-              <Stat value={overview.totals.countries} label="countries" />
-              <Stat value={overview.totals.ongoing} label="attacks going on" tone={overview.totals.ongoing ? TONE.ongoing : undefined} />
-              <Stat value={overview.totals.bannedNow} label="banned now" tone={overview.totals.bannedNow ? TONE.banned : undefined} />
+              <Stat value={totalValue(overview, 'requests')} label="requests" />
+              <Stat value={totalValue(overview, 'visitors')} label="visitor addresses" />
+              <Stat value={totalValue(overview, 'countries')} label="countries" />
+              <Stat value={totalValue(overview, 'ongoing')} label="attacks going on" tone={overview.totals.ongoing ? TONE.ongoing : undefined} />
+              <Stat value={totalValue(overview, 'bannedNow')} label="banned now" tone={overview.totals.bannedNow ? TONE.banned : undefined} />
               <Box sx={{ flex: 1 }} />
               <Box sx={{ fontSize: 11, color: C.muted }}>
                 Live · updated {new Date(dataUpdatedAt).toLocaleTimeString()}
@@ -121,7 +131,7 @@ export function Edge() {
               <EdgeSites
                 rows={overview.sites}
                 partial={overview.partial.includes('sites')}
-                onPick={(r) => explore('kind:proxy instance:' + r.instance + (r.host ? ' host:' + r.host : ''))}
+                onPick={(r) => explore(siteQuery(r))}
               />
             </Box>
           </Box>
@@ -190,11 +200,11 @@ export function Edge() {
   )
 }
 
-function Stat({ value, label, tone }: { value: number; label: string; tone?: string }) {
+function Stat({ value, label, tone }: { value: string; label: string; tone?: string }) {
   return (
     <Box>
       <Box sx={{ fontSize: 22, fontWeight: 600, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.02em', color: tone ?? C.text }}>
-        {value.toLocaleString()}
+        {value}
       </Box>
       <Box sx={{ fontSize: 12, color: C.text2 }}>{label}</Box>
     </Box>

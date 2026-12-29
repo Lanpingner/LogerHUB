@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { createOverviewCache } from '../src/lib/edge-cache'
+import { createOverviewCache, ttlFor } from '../src/lib/edge-cache'
 
 /** The route's cache: one load per range at a time, kept 10 s from when it finished, and
  *  never pinned by a load that hangs. */
@@ -51,5 +51,25 @@ describe('createOverviewCache', () => {
     const cache = createOverviewCache<number>({ ttlMs: 10_000, timeoutMs: 20, now: () => 0 })
     await expect(cache.get('15', () => new Promise<number>(() => {}))).rejects.toThrow(/timed out/)
     expect(await cache.get('15', async () => 3)).toBe(3)
+  })
+})
+
+describe('ttlFor', () => {
+  test('long ranges are cached longer, so one tab cannot rerun 30 days of queries every 10 s', () => {
+    expect(ttlFor(15)).toBe(10_000)
+    expect(ttlFor(60)).toBe(10_000)
+    expect(ttlFor(360)).toBe(60_000)
+    expect(ttlFor(1440)).toBe(60_000)
+    expect(ttlFor(10080)).toBe(300_000)
+    expect(ttlFor(43200)).toBe(300_000)
+  })
+  test('the cache honours a ttl given per call', async () => {
+    let now = 0
+    let loads = 0
+    const cache = createOverviewCache<number>({ ttlMs: 10_000, timeoutMs: 60_000, now: () => now })
+    const load = async () => ++loads
+    await cache.get('30d', load, 300_000)
+    now = 200_000
+    expect(await cache.get('30d', load, 300_000)).toBe(1)
   })
 })

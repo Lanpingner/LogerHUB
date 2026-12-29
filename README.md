@@ -437,6 +437,11 @@ than a sample:
 | Throttled | 50 or more 429s, or nginx's own 503s, in 5 minutes | `EDGE_THROTTLED=50` |
 | fail2ban attempts | 5 or more matched attempts for one address in one jail in 15 minutes | `EDGE_ATTEMPTS=5` |
 
+A flood stays a flood while it stays over the limit, even once its own earlier minutes have
+raised its average. The catch: a legitimate client that first appears at more than 300
+requests a minute, such as a new integration or a load test, is listed as a flood until it
+slows down. Put it in `EDGE_IGNORE_CIDRS`.
+
 An address attacking two or more proxies is marked **across the fleet**. An address sending
 100 requests in 5 minutes to each of two proxies is listed even with no other signal
 (`EDGE_FLEET_MIN=100`). Private addresses are never attackers, and nor are the networks you

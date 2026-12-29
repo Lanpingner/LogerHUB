@@ -38,7 +38,7 @@ function fakeLoki(route: Route, geo: unknown = { mode: 'dbip', loaded: true, ver
 }
 
 const has = (q: string, ...parts: string[]) => parts.every((p) => q.includes(p))
-const isPerIp1m = (q: string) => has(q, 'sum by (ip, instance)', '[1m]') && !q.includes('net')
+const isPerIp1m = (q: string) => has(q, 'sum by (ip, instance)', '[1m]') && !q.includes('net') && !q.includes('offset')
 const isLocations = (q: string) => has(q, 'sum by (loc, country, city, instance)')
 const isCountries = (q: string) => has(q, 'sum by (country)')
 const isAttackerLoc = (q: string) => has(q, 'sum by (ip, loc, country, city)')
@@ -89,9 +89,16 @@ describe('signal queries', () => {
     expect(q.probe5m).toMatch(/>= 3\)$/)
     expect(q.throttled5m).toMatch(/>= 50\)$/)
     expect(q.attempts15m).toMatch(/>= 5\)$/)
-    // The baseline and the fleet count need every address, quiet ones included.
-    expect(q.baselinePerMin).not.toMatch(/[<>]=?\s*\d+\)?$/)
-    expect(q.perIp5m).not.toContain('>')
+  })
+
+  test('the baseline is only for addresses already over the flood floor', () => {
+    expect(q.baselinePerMin).toContain('/ 60 and on (ip, instance) (')
+    expect(q.baselinePerMin).toContain('[1m])) > 300')
+  })
+
+  test('the fleet count is only for addresses seen on two or more proxies', () => {
+    expect(q.perIp5m).toContain('and on (ip) (count by (ip) (sum by (ip, instance) (count_over_time(')
+    expect(q.perIp5m).toMatch(/>= 2\)\)$/)
   })
 
   test('networks are grouped before they are ranked', () => {
@@ -177,6 +184,40 @@ describe('edgeOverview', () => {
     const urls = fakeLoki((q, u) => (isPerIp1m(q) ? [{ metric: { ip: '2001:db8::1%`) | x', instance: 'web-01' }, values: floodRange(2, 0, 2400) }] : withFlood(q, u)))
     await edgeOverview(15, { nowMs: NOW, env: {} })
     expect(urls.some((u) => decodeURIComponent(u).includes('%`'))).toBe(false)
+  })
+
+  test('a refused baseline lists no floods and says the list is partial', async () => {
+    fakeLoki((q, u) => (q.includes('offset 1m') ? 'refuse' : withFlood(q, u)))
+    const o = await edgeOverview(15, { nowMs: NOW, env: {} })
+    expect(o.partial).toContain('attacks')
+    expect(o.attacks.filter((a) => a.kind === 'flood')).toEqual([])
+  })
+
+  test('only attackers going on or banned are kept past the 300-place cap', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => ({
+      metric: { loc: `${(i % 80) - 40}.${i % 10},${i}.0`, country: 'US', city: 'C' + i, instance: 'web-01' },
+      value: [sec(NOW), String(10_000 - i)] as [number, string],
+    }))
+    const STOPPED = '198.51.100.77'
+    fakeLoki((q) => {
+      if (isPerIp1m(q)) return [{ metric: { ip: STOPPED, instance: 'web-01' }, values: floodRange(30, 28, 2400) }]
+      if (isAttackerLoc(q)) return [{ metric: { ip: STOPPED, loc: '-33.9,151.2', country: 'AU', city: 'Sydney' }, value: [sec(NOW), '5'] }]
+      if (isLocations(q)) return [...many, { metric: { loc: '-33.9,151.2', country: 'AU', city: 'Sydney', instance: 'web-01' }, value: [sec(NOW), '5'] }]
+      return undefined
+    })
+    const o = await edgeOverview(60, { nowMs: NOW, env: {} })
+    expect(o.attacks[0].status).toBe('stopped')
+    expect(o.locations).toHaveLength(300)
+    expect(o.locations.some((l) => l.loc === '-33.9,151.2')).toBe(false)
+  })
+
+  test('sites queries are bounded, so random Host headers cannot blank them', () => {
+    const urls = fakeLoki(() => undefined)
+    return edgeOverview(15, { nowMs: NOW, env: {} }).then(() => {
+      const qs = urls.map((u) => new URL(u).searchParams.get('query') ?? '').filter((x) => x.includes('by (instance, host, upstream)'))
+      expect(qs).toHaveLength(3)
+      for (const x of qs) expect(x.startsWith('topk(200, ')).toBe(true)
+    })
   })
 
   test('more than 300 locations: the busiest 300 plus every attacker, the rest counted', async () => {

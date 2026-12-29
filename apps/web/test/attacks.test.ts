@@ -57,6 +57,35 @@ describe('flood', () => {
   })
 })
 
+describe('a long flood', () => {
+  test('keeps counting once its own earlier minutes raise the baseline', () => {
+    // 400/min from minute 80 to 100: by minute 87 the trailing hour's average passes 40,
+    // so 400 is no longer 10x the baseline. Once held, a flood stays held while it stays
+    // over the floor.
+    const pts = range(80, 100, 400)
+    const base = pts.map(([m]) => [m, ((m - 80) * 400) / 60] as [number, number])
+    const a = run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), base)] }, [ban(84, 'web-01', 'sshd')])
+    expect(a).toHaveLength(1)
+    expect(a[0]).toMatchObject({ kind: 'flood', status: 'ongoing', startMs: minute(80), lastMs: minute(100) })
+  })
+
+  test('a busy address that was never a flood does not become one by staying busy', () => {
+    const pts = range(80, 100, 400)
+    expect(run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), pts.map(([m]) => [m, 100] as [number, number]))] })).toEqual([])
+  })
+})
+
+describe('a signal Loki could not answer', () => {
+  test('no baseline means no floods, not a baseline of 0', () => {
+    const a = detectAttacks({ ...sig({ perIp1m: [flood(98, 100)] }), unavailable: ['baselinePerMin'] }, [], CFG, NOW)
+    expect(a).toEqual([])
+  })
+  test('other kinds still work without the baseline', () => {
+    const a = detectAttacks({ ...sig({ perIp1m: [flood(98, 100)], notFound5m: [series(at({}), [[100, 60]])] }), unavailable: ['baselinePerMin'] }, [], CFG, NOW)
+    expect(a.map((x) => x.kind)).toEqual(['scanning'])
+  })
+})
+
 describe('episodes', () => {
   test('quiet boundary: exactly quietMin since the last held minute is stopped, one less is going on', () => {
     expect(run({ perIp1m: [flood(90, 95)] })[0].status).toBe('stopped')
@@ -261,11 +290,22 @@ describe('never a source', () => {
   })
 })
 
-test('newest start first', () => {
+test('newest start first within a status', () => {
   const a = run({
     perIp1m: [flood(80, 82), series({ ip: '198.51.100.1', instance: 'web-01' }, range(90, 92, 400))],
   })
   expect(a.map((x) => x.source)).toEqual(['198.51.100.1', IP])
+})
+
+test('going on first, then banned, then stopped, whatever their start', () => {
+  const a = run({
+    perIp1m: [
+      flood(40, 100), // going on, oldest start
+      series({ ip: '198.51.100.1', instance: 'web-01' }, range(90, 92, 400)), // stopped, newest
+      series({ ip: '198.51.100.2', instance: 'web-01' }, range(70, 75, 400)), // banned
+    ],
+  }, [ban(75, 'web-01', 'nginx-limit', 'ban', '198.51.100.2')])
+  expect(a.map((x) => x.status)).toEqual(['ongoing', 'banned', 'stopped'])
 })
 
 describe('attackConfig', () => {

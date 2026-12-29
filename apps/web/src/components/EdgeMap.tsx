@@ -9,7 +9,7 @@ import { C, SANS } from '../lib/tokens'
 import type { EdgeOverview, MapLocation } from '../lib/edge-queries'
 import type { Attack } from '../lib/attacks'
 import { ISO_NUMERIC_TO_ALPHA2 } from '../lib/iso-numeric'
-import { TONE, countryName, countryShade, dotColour, dotRadius, kindLabel, lineWidth } from '../lib/edge-map'
+import { TONE, countryName, countryShade, dotColour, dotRadius, kindLabel, lineWidth, mapNotice } from '../lib/edge-map'
 
 /**
  * The Edge page's world map: a dot per place visitors come from, lines to the proxies that
@@ -110,12 +110,7 @@ export function EdgeMap({
     return [...set]
   }, [data.locations])
 
-  const geoMessage =
-    data.geo.mode === 'off'
-      ? 'Location lookup is turned off'
-      : data.geo.mode !== 'unknown' && !data.geo.loaded
-        ? 'Locations appear once the IP database has downloaded — it is fetched by the gateway at startup'
-        : undefined
+  const geoMessage = mapNotice(data)
 
   return (
     <Box sx={{ position: 'relative', border: '1px solid ' + C.border, borderRadius: '8px', overflow: 'hidden', background: `radial-gradient(ellipse at 50% 40%, ${C.raised} 0%, ${C.bg} 75%)` }}>

@@ -4,7 +4,7 @@ import Box from '@mui/material/Box'
 import { C, MONO } from '../lib/tokens'
 import type { Attack } from '../lib/attacks'
 import type { MapLocation } from '../lib/edge-queries'
-import { TONE, attackLabel, countryName, kindLabel } from '../lib/edge-map'
+import { TONE, attackLabel, countryName, kindLabel, visibleAttacks } from '../lib/edge-map'
 
 /** The attacks the detector found, newest first: what, from where, at which proxy, how
  *  hard, and whether fail2ban has dealt with it. */
@@ -51,6 +51,7 @@ export function AttackList({
 }) {
   const count = (s: Attack['status']) => attacks.filter((a) => a.status === s).length
   const where = new Map(locations.filter((l) => l.attackId).map((l) => [l.attackId!, l]))
+  const { shown, hiddenStopped } = visibleAttacks(attacks)
 
   return (
     <Box sx={{ background: C.panel, border: '1px solid ' + C.border, borderRadius: '8px', overflow: 'hidden' }}>
@@ -72,7 +73,7 @@ export function AttackList({
       {attacks.length === 0 ? (
         <Box sx={{ px: 1.75, py: 2, fontSize: 12, color: C.muted }}>No attacks in this range</Box>
       ) : (
-        attacks.map((a) => {
+        shown.map((a) => {
           const label = attackLabel(a, nowMs)
           const tone = TONE[a.status]
           const loc = where.get(a.id)
@@ -153,6 +154,11 @@ export function AttackList({
             </Box>
           )
         })
+      )}
+      {hiddenStopped > 0 && (
+        <Box sx={{ px: 1.75, py: 1, fontSize: 12, color: C.muted, borderTop: '1px solid ' + C.border + '80' }}>
+          {hiddenStopped} older stopped {hiddenStopped === 1 ? 'attack' : 'attacks'} not shown
+        </Box>
       )}
     </Box>
   )
