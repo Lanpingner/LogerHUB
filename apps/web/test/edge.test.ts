@@ -106,3 +106,15 @@ describe('edgeSummary', () => {
     expect(edgeSummary([row({ kind: 'request', status: 500 })]).byHost).toEqual([])
   })
 })
+
+describe('the Bans page query', () => {
+  it('leaves attempts out, so they cannot crowd the bans out of the sample', async () => {
+    const { BAN_QUERY } = await import('../src/lib/edge.ts')
+    const { parse, compile } = await import('../../../packages/shared/src/query.ts')
+    const { query, issues } = parse(BAN_QUERY)
+    expect(issues).toEqual([])
+    const { logql } = compile(query, {})
+    expect(logql).toContain('kind = "ban"')
+    expect(logql).toContain('action != "found"')
+  })
+})

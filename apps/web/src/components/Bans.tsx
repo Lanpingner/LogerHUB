@@ -8,7 +8,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useConsole } from '../store/console'
 import { C, MONO, minutesFor } from '../lib/tokens'
 import type { SearchResponse } from '../lib/types'
-import { banSummary } from '../lib/edge'
+import { BAN_QUERY, SEARCH_LIMIT, banSummary } from '../lib/edge'
 import { TimeRangeSelector } from './TimeRangeSelector'
 import { Panel } from './Panel'
 import { Cell, EmptyRow, TableHead } from './LogExplorer'
@@ -51,7 +51,7 @@ export function Bans() {
   const { data, isFetching, dataUpdatedAt } = useQuery<SearchResponse>({
     queryKey: ['ban-lines', range],
     queryFn: async () => {
-      const res = await fetch('/api/search?range=' + range + '&limit=5000&q=' + encodeURIComponent('kind:ban'))
+      const res = await fetch('/api/search?range=' + range + '&limit=' + SEARCH_LIMIT + '&q=' + encodeURIComponent(BAN_QUERY))
       if (!res.ok) throw new Error(String(res.status))
       return res.json()
     },
@@ -96,6 +96,11 @@ export function Bans() {
           {s.current.length.toLocaleString()} banned now · {s.repeat.length.toLocaleString()} banned on more than one host
           {isFetching ? ' — loading' : ''}
         </Box>
+        {rows.length >= SEARCH_LIMIT ? (
+          <Tooltip title="Only the newest bans in this range were read, so older ones are missing from every panel. Narrow the range to see all of them.">
+            <Box sx={{ fontSize: 11, color: C.warning, cursor: 'help' }}>newest {SEARCH_LIMIT.toLocaleString()} only</Box>
+          </Tooltip>
+        ) : null}
         <Box sx={{ flex: 1 }} />
         <TimeRangeSelector />
       </Box>

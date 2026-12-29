@@ -102,7 +102,10 @@ impl ProxyLine {
             400..=499 => "warn",
             _ => "info",
         };
-        let (path, query) = match self.target.as_deref() {
+        // An absolute-form target (`GET http://u:p@host/x`, which Apache logs as sent) can
+        // carry credentials before any query does.
+        let target = self.target.as_deref().map(crate::redact::strip_userinfo_text);
+        let (path, query) = match target.as_deref() {
             Some(t) => match t.split_once('?') {
                 Some((p, q)) => (Some(p.to_string()), Some(crate::redact::redact_query(q))),
                 None => (Some(t.to_string()), None),
@@ -325,6 +328,14 @@ mod tests {
         let e = parse_line(SourceKind::Nginx, Format::Combined, line, &ParseCtx::default()).unwrap();
         assert!(!serde_json::to_string(&e).unwrap().contains("s3cret"));
         assert_eq!(proxy(&e)["query"]["q"]["token"], "[redacted]");
+    }
+
+    #[test]
+    fn an_absolute_target_loses_its_userinfo() {
+        let line = COMBINED.replace("GET /api/x?token=s3cret&page=2", "GET http://u:pw@h.io/x");
+        let e = parse_line(SourceKind::Apache, Format::Combined, &line, &ParseCtx::default()).unwrap();
+        assert!(!serde_json::to_string(&e).unwrap().contains("pw"), "{}", e.msg);
+        assert_eq!(proxy(&e)["path"], "http://h.io/x");
     }
 
     #[test]

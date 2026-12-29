@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,13 +33,15 @@ pub struct Shipper {
     /// Backoff after a failure starts here and doubles to `max_backoff`.
     pub base_backoff: Duration,
     pub max_backoff: Duration,
+    /// How long a service the gateway refused (4403) is left alone.
+    pub refuse_for: Duration,
     conns: HashMap<Key, (Connection, Hello)>,
     /// Entries lost since the last acked batch — pruned, unreadable, refused — reported in
     /// the next batch's `droppedSinceLast`.
     dropped: u64,
     /// Chunks of a file already acked, so a file retried after a failure part-way does not
     /// send them again.
-    acked: HashMap<PathBuf, HashSet<usize>>,
+    acked: HashMap<PathBuf, HashSet<String>>,
     counted_skips: HashSet<PathBuf>,
     /// Service/env pairs the gateway refused (4403), and until when to leave them be.
     refused: HashMap<Key, Instant>,
@@ -47,8 +49,12 @@ pub struct Shipper {
     /// usually. Kept for the operator to fix, skipped so the rest of the queue moves, and
     /// tried again after the next maintenance pass.
     unreadable: HashSet<PathBuf>,
+    /// Files skipped because their service is refused, with that service.
+    refused_files: HashMap<PathBuf, Key>,
+    /// Files fully acked whose delete failed. Never sent again by this process; the
+    /// operator has a permissions problem to fix, and resending would flood the gateway.
+    undeletable: HashSet<PathBuf>,
     failures: u32,
-    counter: u64,
     last_maintain: Option<Instant>,
 }
 
@@ -58,14 +64,16 @@ impl Shipper {
             cfg,
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
+            refuse_for: Duration::from_secs(60),
             conns: HashMap::new(),
             dropped: 0,
             acked: HashMap::new(),
             counted_skips: HashSet::new(),
             refused: HashMap::new(),
             unreadable: HashSet::new(),
+            refused_files: HashMap::new(),
+            undeletable: HashSet::new(),
             failures: 0,
-            counter: 0,
             last_maintain: None,
         }
     }
@@ -105,10 +113,12 @@ impl Shipper {
         Ok(self.conns.get_mut(key).expect("just inserted"))
     }
 
-    fn next_id(&mut self) -> String {
-        self.counter += 1;
-        let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        format!("{}-{ms}-{}", self.cfg.instance, self.counter)
+    /// The same id for the same entries every time they are sent, so a retry after a lost
+    /// ack is one the gateway can recognise. The limits are part of it: after the gateway
+    /// changes them, chunk 0 holds different entries and must not be taken for the old one.
+    fn batch_id(&self, path: &Path, group: usize, hello: &Hello, chunk: usize) -> String {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+        format!("{}-{stem}-{group}-{}x{}-{chunk}", self.cfg.instance, hello.max_entries_per_batch, hello.max_batch_bytes)
     }
 
     pub fn step(&mut self) -> Step {
@@ -116,7 +126,16 @@ impl Shipper {
             self.maintain();
         }
         let files = match spool::oldest(&self.cfg.spool, usize::MAX) {
-            Ok(f) => f.into_iter().filter(|p| !self.unreadable.contains(p)).take(16).collect::<Vec<_>>(),
+            Ok(f) => {
+                let now = Instant::now();
+                let refused = |p: &PathBuf| {
+                    self.refused_files.get(p).is_some_and(|k| self.refused.get(k).is_some_and(|until| now < *until))
+                };
+                f.into_iter()
+                    .filter(|p| !self.unreadable.contains(p) && !self.undeletable.contains(p) && !refused(p))
+                    .take(16)
+                    .collect::<Vec<_>>()
+            }
             Err(e) => {
                 eprintln!("logerhub-agent ship: cannot list the spool {}: {e}", self.cfg.spool.display());
                 return Step::Blocked(self.backoff());
@@ -175,9 +194,9 @@ impl Shipper {
                 None => groups.push((key, vec![entry])),
             }
         }
-        let mut idx = 0;
-        for (key, mut entries) in groups {
+        for (group, (key, mut entries)) in groups.into_iter().enumerate() {
             if self.refused.get(&key).is_some_and(|until| Instant::now() < *until) {
+                self.refused_files.insert(path.clone(), key);
                 return Ok(false);
             }
             let hello = match self.connection(&key) {
@@ -189,7 +208,8 @@ impl Shipper {
                 Err(CloseError::Refused(why)) => {
                     // This file waits; files for other services carry on.
                     eprintln!("logerhub-agent ship: {why}");
-                    self.refused.insert(key, Instant::now() + self.max_backoff);
+                    self.refused.insert(key.clone(), Instant::now() + self.refuse_for);
+                    self.refused_files.insert(path.clone(), key);
                     return Ok(false);
                 }
                 Err(CloseError::Retry(why)) => {
@@ -206,24 +226,22 @@ impl Shipper {
                 eprintln!("logerhub-agent ship: dropped {} entries too big for any batch", before - entries.len());
                 self.dropped += (before - entries.len()) as u64;
             }
-            for chunk in chunks(&entries, &hello) {
-                let this = idx;
-                idx += 1;
-                if self.acked.get(path).is_some_and(|a| a.contains(&this)) {
+            for (n, chunk) in chunks(&entries, &hello).into_iter().enumerate() {
+                let id = self.batch_id(path, group, &hello, n);
+                if self.acked.get(path).is_some_and(|a| a.contains(&id)) {
                     continue;
                 }
-                let id = self.next_id();
                 let dropped = self.dropped;
                 let sent = self.conns.get_mut(&key).expect("connected above").0.send_batch(&id, chunk, dropped);
                 match sent {
                     Ok(Outcome::Ack) => {
                         self.dropped = 0;
-                        self.acked.entry(path.clone()).or_default().insert(this);
+                        self.acked.entry(path.clone()).or_default().insert(id);
                     }
                     Ok(Outcome::Nack { retryable: false, reason }) => {
                         eprintln!("logerhub-agent ship: the gateway refused {} entries for good: {reason}", chunk.len());
                         self.dropped += chunk.len() as u64;
-                        self.acked.entry(path.clone()).or_default().insert(this);
+                        self.acked.entry(path.clone()).or_default().insert(id);
                     }
                     Ok(Outcome::Nack { retryable: true, reason }) => {
                         eprintln!("logerhub-agent ship: the gateway asked to retry: {reason}");
@@ -237,9 +255,16 @@ impl Shipper {
                 }
             }
         }
-        let _ = std::fs::remove_file(path);
         self.acked.remove(path);
         self.counted_skips.remove(path);
+        self.refused_files.remove(path);
+        if let Err(e) = std::fs::remove_file(path) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("logerhub-agent ship: sent {} but cannot delete it, and will not send it again: {e}", path.display());
+                self.undeletable.insert(path.clone());
+                return Err(self.backoff());
+            }
+        }
         Ok(true)
     }
 
@@ -312,6 +337,8 @@ mod tests {
         Vanish,
         NackFatal,
         Close(u16),
+        /// First in a connection's script: advertise this maxEntriesPerBatch in hello.
+        Hello(u64),
     }
 
     /// A gateway stand-in: one script of replies per connection, in order. Returns the
@@ -322,7 +349,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
         std::thread::spawn(move || {
-            for replies in script {
+            for mut replies in script {
                 let Ok((stream, _)) = listener.accept() else { return };
                 let mut ws = tungstenite::accept(stream).unwrap();
                 if let Some(Reply::Close(code)) = replies.first() {
@@ -331,7 +358,12 @@ mod tests {
                     let _ = ws.read();
                     continue;
                 }
-                ws.send(Message::text(json!({ "t": "hello", "maxEntriesPerBatch": 500, "maxBatchBytes": 1048576, "ackWindow": 8 }).to_string())).unwrap();
+                let mut max_entries = 500;
+                if let Some(Reply::Hello(n)) = replies.first() {
+                    max_entries = *n;
+                    replies.remove(0);
+                }
+                ws.send(Message::text(json!({ "t": "hello", "maxEntriesPerBatch": max_entries, "maxBatchBytes": 1048576, "ackWindow": 8 }).to_string())).unwrap();
                 for reply in replies {
                     let frame: Value = loop {
                         match ws.read() {
@@ -348,7 +380,7 @@ mod tests {
                             .send(Message::text(json!({ "t": "nack", "id": id, "reason": "env out of scope", "retryable": false }).to_string()))
                             .unwrap(),
                         Reply::Vanish => break,
-                        Reply::Close(_) => unreachable!(),
+                        Reply::Close(_) | Reply::Hello(_) => unreachable!(),
                     }
                 }
             }
@@ -532,6 +564,67 @@ mod tests {
         assert!(locked.exists(), "a permission problem is the operator's to fix, not a reason to delete");
         assert_eq!(seen.lock().unwrap().len(), 1);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    #[test]
+    fn a_retry_reuses_the_batch_id_so_the_gateway_can_drop_the_duplicate() {
+        let dir = tempdir();
+        spool_lines(&dir, 2, "line");
+        let (url, seen) = gateway(vec![vec![Reply::Vanish], vec![Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        run_until_empty(&mut s, &dir);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["id"], seen[1]["id"]);
+    }
+
+    #[test]
+    fn refused_files_do_not_fill_the_window_other_services_need() {
+        let dir = tempdir();
+        for _ in 0..20 {
+            spool_service(&dir, "not-in-scope");
+        }
+        spool_service(&dir, "edge-nginx");
+        let (url, seen) = gateway(vec![vec![Reply::Close(4403)], vec![Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        s.refuse_for = Duration::from_secs(60);
+        for _ in 0..5 {
+            s.step();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the edge-nginx file got past twenty refused ones");
+        assert_eq!(spool::oldest(&dir, 100).unwrap().len(), 20);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_deleted_is_not_sent_again_and_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        spool_lines(&dir, 1, "sticky");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (url, seen) = gateway(vec![vec![Reply::Ack, Reply::Ack, Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        for _ in 0..5 {
+            s.step();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_retry_after_the_gateway_changed_its_limits_loses_nothing() {
+        let dir = tempdir();
+        spool_lines(&dir, 3, "line");
+        // First connection takes one entry per batch, acks the first and vanishes on the
+        // second; the next one takes 500. Chunk 0 means something else now.
+        let (url, seen) = gateway(vec![vec![Reply::Hello(1), Reply::Ack, Reply::Vanish], vec![Reply::Ack, Reply::Ack]]);
+        let mut s = quick(cfg(&dir, &url));
+        run_until_empty(&mut s, &dir);
+        let seen = seen.lock().unwrap();
+        let after: Vec<String> = seen[2..].iter().flat_map(|f| f["entries"].as_array().unwrap().iter().map(|e| e["msg"].as_str().unwrap().to_string())).collect();
+        for want in ["line1", "line2"] {
+            assert!(after.iter().any(|m| m == want), "{want} lost: {after:?}");
+        }
     }
 
     #[test]

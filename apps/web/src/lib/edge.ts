@@ -129,3 +129,13 @@ export function banSummary(rows: LogRow[], window: { startMs: number; endMs: num
     .sort((a, b) => b.instances.length - a.instances.length || b.bans - a.bans)
   return { current, perJail, repeat }
 }
+
+/**
+ * What the Bans page asks for. Attempts (`action:found`) are left out: on a public host
+ * with `attempts = true` they outnumber bans by thousands, and the search returns only
+ * the newest rows, so they would push the bans the page is about out of the sample.
+ */
+export const BAN_QUERY = 'kind:ban NOT action:found'
+
+/** The most rows `/api/search` returns, whatever is asked for. */
+export const SEARCH_LIMIT = 2000

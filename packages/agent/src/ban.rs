@@ -47,13 +47,11 @@ pub fn parse_banned(output: &str) -> Vec<(String, String)> {
     out
 }
 
-/// fail2ban fills `<restored>` with 0 or 1.
+/// fail2ban fills `<restored>` with 0 or 1. Anything else — a fail2ban too old to know the
+/// tag passes `<restored>` through literally — reads as not restored rather than failing the
+/// action, because losing the ban would cost more than the flag.
 pub fn parse_restored(v: Option<&str>) -> Result<bool, String> {
-    match v {
-        None | Some("0") | Some("false") => Ok(false),
-        Some("1") | Some("true") => Ok(true),
-        Some(other) => Err(format!("--restored must be 0 or 1, not \"{other}\"")),
-    }
+    Ok(matches!(v, Some("1") | Some("true")))
 }
 
 /// Writes the lines as one spool file and returns how many. The spool must exist.
@@ -128,7 +126,9 @@ mod tests {
         assert_eq!(parse_restored(Some("1")), Ok(true));
         assert_eq!(parse_restored(Some("0")), Ok(false));
         assert_eq!(parse_restored(None), Ok(false));
-        assert!(parse_restored(Some("yes please")).is_err());
+        // A fail2ban too old to fill the tag passes it through literally. Failing the action
+        // over it would lose the ban, which matters more than the flag.
+        assert_eq!(parse_restored(Some("<restored>")), Ok(false));
     }
 
     #[test]

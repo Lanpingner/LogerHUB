@@ -38,8 +38,16 @@ impl State {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        let mut f = std::fs::File::create(&tmp)?;
+        io::Write::write_all(&mut f, &serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
+        // Synced before the rename: after a power loss an empty state would read as a first
+        // run, start at the end of every file, and skip what was appended while stopped.
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 

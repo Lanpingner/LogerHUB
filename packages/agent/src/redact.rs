@@ -164,6 +164,12 @@ fn strip_userinfo(t: &str, authority: &Regex) -> String {
     authority.replace_all(t, |c: &regex::Captures| format!("//{}", scrub_authority(&c[1]))).into_owned()
 }
 
+/// Free text with every url's userinfo removed, and nothing else changed: for a request
+/// target, whose query is redacted by key separately.
+pub fn strip_userinfo_text(t: &str) -> String {
+    strip_userinfo(t, &AUTHORITY_IN_TEXT)
+}
+
 /// Free text with every url's userinfo removed and every query and fragment, to the next
 /// whitespace, replaced by `?[redacted]` / `#[redacted]`. For a raw line no parser
 /// understood: nothing in it can be redacted by key, so whatever might hold a credential goes.

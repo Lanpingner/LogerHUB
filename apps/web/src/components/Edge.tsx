@@ -8,7 +8,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useConsole } from '../store/console'
 import { C, latencyColor } from '../lib/tokens'
 import type { SearchResponse } from '../lib/types'
-import { edgeSummary } from '../lib/edge'
+import { SEARCH_LIMIT, edgeSummary } from '../lib/edge'
 import { TimeRangeSelector } from './TimeRangeSelector'
 import { Panel, RankedBars } from './Panel'
 import { Cell, EmptyRow, TableHead } from './LogExplorer'
@@ -24,7 +24,7 @@ export function Edge() {
   const { data, isFetching } = useQuery<SearchResponse>({
     queryKey: ['edge-lines', range],
     queryFn: async () => {
-      const res = await fetch('/api/search?range=' + range + '&limit=5000&q=' + encodeURIComponent('kind:proxy'))
+      const res = await fetch('/api/search?range=' + range + '&limit=' + SEARCH_LIMIT + '&q=' + encodeURIComponent('kind:proxy'))
       if (!res.ok) throw new Error(String(res.status))
       return res.json()
     },
@@ -48,7 +48,8 @@ export function Edge() {
       <Box sx={{ flex: 'none', display: 'flex', alignItems: 'center', gap: 2, px: 2, py: 1, borderBottom: '1px solid ' + C.border, background: C.panel }}>
         <Box sx={{ fontSize: 13, fontWeight: 600 }}>Edge</Box>
         <Box sx={{ fontSize: 11, color: C.muted }}>
-          {rows.length.toLocaleString()} proxy lines sampled{isFetching ? ' — loading' : ''}
+          {rows.length >= SEARCH_LIMIT ? 'the newest ' : ''}
+          {rows.length.toLocaleString()} proxy lines in this range{isFetching ? ' — loading' : ''}
         </Box>
         <Box sx={{ flex: 1 }} />
         <TimeRangeSelector />

@@ -201,6 +201,14 @@ pub fn run_pipe(cfg: &SinkConfig, source: &str, input: impl BufRead + Send + 'st
         .source(source)
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no source named \"{source}\" in the config")))?;
+    // Apache starts piped loggers as root: a spool created here would belong to root and
+    // lock sink out of it, so it has to exist already, as `ban` requires too.
+    if !cfg.spool.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the spool {} is missing; create it as the README says (mode 2770, group logerhub)", cfg.spool.display()),
+        ));
+    }
     let mut w = Writer::new(cfg, src, ParseCtx { local_offset: local_offset(), attempts: false })?;
     let mut complaints = Complaints::new(source);
     let (tx, rx) = mpsc::sync_channel::<io::Result<String>>(1024);
@@ -309,11 +317,28 @@ pub fn run_sink(cfg: SinkConfig, from_start: bool) -> io::Result<()> {
             spawn_source(s.clone(), cfg.clone(), ctx, from_start, stop.clone())
         })
         .collect();
-    if handles.is_empty() {
-        eprintln!("logerhub-agent sink: no source to run (pipe sources are started by Apache)");
+    let wanted = cfg.sources.iter().filter(|s| s.input != Input::Pipe).count();
+    if wanted == 0 {
+        eprintln!("logerhub-agent sink: every source is a pipe, which Apache starts; nothing to run");
+        return Ok(());
     }
+    // Exiting non-zero is what lets systemd's Restart=on-failure try again.
+    if handles.len() < wanted {
+        let failed = wanted - handles.len();
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            let _ = h.join();
+        }
+        return Err(io::Error::other(format!("{failed} of {wanted} sources could not start")));
+    }
+    let mut panicked = 0;
     for h in handles {
-        let _ = h.join();
+        if h.join().is_err() {
+            panicked += 1;
+        }
+    }
+    if panicked > 0 {
+        return Err(io::Error::other(format!("{panicked} source threads panicked")));
     }
     Ok(())
 }
@@ -333,6 +358,7 @@ mod tests {
     const LINE: &str = r#"203.0.113.7 - - [29/Dec/2026:10:01:02 +0000] "GET /a HTTP/1.1" 200 5 "-" "curl""#;
 
     fn cfg(dir: &Path, sources: Vec<Source>) -> SinkConfig {
+        std::fs::create_dir_all(dir.join("spool")).unwrap();
         SinkConfig { spool: dir.join("spool"), state: dir.join("state.json"), env: "prod".into(), sources }
     }
 
@@ -466,6 +492,25 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
         assert_eq!(got, n);
+    }
+
+    #[test]
+    fn pipe_never_creates_the_spool() {
+        // Apache runs piped loggers as root: a spool it created would lock sink out.
+        let dir = tempdir();
+        let mut c = cfg(&dir, vec![source("apache", Input::Pipe)]);
+        c.spool = dir.join("missing");
+        assert!(run_pipe(&c, "apache", io::Cursor::new(format!("{LINE}\n"))).is_err());
+        assert!(!c.spool.exists());
+    }
+
+    #[test]
+    fn sink_fails_when_no_source_could_start() {
+        // Exit 0 would leave systemd's Restart=on-failure with nothing to do.
+        let dir = tempdir();
+        let mut c = cfg(&dir, vec![source("file", Input::File { path: dir.join("a.log") })]);
+        c.spool = "/proc/no-such-spool".into();
+        assert!(run_sink(c, false).is_err());
     }
 
     #[test]

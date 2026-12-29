@@ -26,6 +26,9 @@ pub struct Tailer {
     from_start: bool,
     max_read: u64,
     max_line: usize,
+    /// The file rotated away, still open: nginx writes to it until it is told to reopen,
+    /// which can be several polls after the new one appears.
+    old: Option<Old>,
     /// Whether the first open has been tried. Any file opened after that is new, and read
     /// from the top whatever `from_start` says.
     opened_once: bool,
@@ -48,6 +51,7 @@ impl Tailer {
             from_start,
             max_read: MAX_READ,
             max_line: MAX_LINE,
+            old: None,
             opened_once: false,
         };
         if t.open_current().is_err() {
@@ -84,9 +88,14 @@ impl Tailer {
             // replacement is opened before the old handle is let go, so a replacement that
             // cannot be opened yet leaves everything as it was for the next poll.
             Ok(m) if m.ino() != self.inode => {
-                let Ok(next) = File::open(&self.path) else { return Ok(lines) };
-                if !self.partial.is_empty() && !self.skipping {
-                    lines.push(lossy(&std::mem::take(&mut self.partial)));
+                let Ok(next) = File::open(&self.path) else {
+                    self.drain_old(&mut lines);
+                    return Ok(lines);
+                };
+                // A second rotation before the first one went quiet: that older file is done.
+                self.retire_old(&mut lines);
+                if let Some(file) = self.file.take() {
+                    self.old = Some(Old { file, partial: std::mem::take(&mut self.partial), skipping: self.skipping, quiet: 0 });
                 }
                 self.attach(next, 0)?;
                 let _ = self.read_available(&mut lines);
@@ -104,7 +113,31 @@ impl Tailer {
             // Unchanged, or the name is missing mid-rotation: keep the handle we have.
             _ => {}
         }
+        self.drain_old(&mut lines);
         Ok(lines)
+    }
+
+    /// Whatever was appended to the rotated-away file since the last poll. Once it has been
+    /// quiet for `OLD_QUIET_POLLS` polls the writer has moved on, and it is closed.
+    fn drain_old(&mut self, lines: &mut Vec<String>) {
+        let Some(old) = self.old.as_mut() else { return };
+        match drain(&mut old.file, &mut old.partial, &mut old.skipping, self.max_read, self.max_line, lines) {
+            Ok(0) | Err(_) => old.quiet += 1,
+            Ok(_) => old.quiet = 0,
+        }
+        if old.quiet >= OLD_QUIET_POLLS {
+            self.retire_old(lines);
+        }
+    }
+
+    /// Closes the rotated-away file. A last line it never finished goes out as it is.
+    fn retire_old(&mut self, lines: &mut Vec<String>) {
+        if let Some(old) = self.old.take()
+            && !old.partial.is_empty()
+            && !old.skipping
+        {
+            lines.push(lossy(&old.partial));
+        }
     }
 
     /// The inode and the offset of the end of the last complete line returned.
@@ -149,36 +182,53 @@ impl Tailer {
         Ok(())
     }
 
-    /// Reads up to `MAX_READ` and returns how many bytes that was.
+    /// Reads up to `max_read` and returns how many bytes that was.
     fn read_available(&mut self, lines: &mut Vec<String>) -> io::Result<u64> {
         let Some(f) = self.file.as_mut() else { return Ok(0) };
-        let mut buf = Vec::new();
-        f.take(self.max_read).read_to_end(&mut buf)?;
-        let n = buf.len() as u64;
+        let n = drain(f, &mut self.partial, &mut self.skipping, self.max_read, self.max_line, lines)?;
         self.offset += n;
-        let mut rest = &buf[..];
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            let (line, after) = rest.split_at(nl);
-            if self.skipping {
-                self.skipping = false;
-            } else {
-                self.partial.extend_from_slice(line);
-                if !self.partial.is_empty() {
-                    lines.push(lossy(&std::mem::take(&mut self.partial)));
-                }
-            }
-            rest = &after[1..];
-        }
-        if !self.skipping {
-            self.partial.extend_from_slice(rest);
-            if self.partial.len() > self.max_line {
-                // Thrown away, and counted as read: position() moves past it.
-                self.partial.clear();
-                self.skipping = true;
-            }
-        }
         Ok(n)
     }
+}
+
+/// Polls an old file gets with nothing new before it is closed: five seconds.
+const OLD_QUIET_POLLS: u32 = 20;
+
+struct Old {
+    file: File,
+    partial: Vec<u8>,
+    skipping: bool,
+    quiet: u32,
+}
+
+/// Reads up to `max_read` bytes from `f`, appends complete lines to `lines`, and keeps the
+/// unfinished rest in `partial` — or drops it, setting `skipping`, once it passes `max_line`.
+fn drain(f: &mut File, partial: &mut Vec<u8>, skipping: &mut bool, max_read: u64, max_line: usize, lines: &mut Vec<String>) -> io::Result<u64> {
+    let mut buf = Vec::new();
+    f.take(max_read).read_to_end(&mut buf)?;
+    let n = buf.len() as u64;
+    let mut rest = &buf[..];
+    while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+        let (line, after) = rest.split_at(nl);
+        if *skipping {
+            *skipping = false;
+        } else {
+            partial.extend_from_slice(line);
+            if !partial.is_empty() {
+                lines.push(lossy(&std::mem::take(partial)));
+            }
+        }
+        rest = &after[1..];
+    }
+    if !*skipping {
+        partial.extend_from_slice(rest);
+        if partial.len() > max_line {
+            // Thrown away, and counted as read: position() moves past it.
+            partial.clear();
+            *skipping = true;
+        }
+    }
+    Ok(n)
 }
 
 fn lossy(raw: &[u8]) -> String {
@@ -294,6 +344,26 @@ pub(crate) mod tests {
         append(&log, "rotated in\n");
         let mut t = Tailer::open(log, Some((u64::MAX, 5)), false).limits(64, 128);
         assert_eq!(t.poll().unwrap(), ["rotated in"]);
+    }
+
+    #[test]
+    fn lines_written_to_the_old_file_after_the_switch_still_arrive() {
+        // logrotate `create`: nginx keeps writing to access.log.1 until USR1 reaches it,
+        // which can be several polls after the new file appeared.
+        let dir = tempdir();
+        let log = dir.join("access.log");
+        append(&log, "");
+        let mut t = Tailer::open(log.clone(), None, false).limits(64, 128);
+        append(&log, "before\npar");
+        fs::rename(&log, dir.join("access.log.1")).unwrap();
+        append(&log, "new\n");
+        let mut got = t.poll().unwrap();
+        append(&dir.join("access.log.1"), "tial\nlate\n");
+        for _ in 0..3 {
+            got.extend(t.poll().unwrap());
+        }
+        got.sort();
+        assert_eq!(got, ["before", "late", "new", "partial"]);
     }
 
     #[test]
