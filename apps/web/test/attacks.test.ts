@@ -189,6 +189,18 @@ describe('bans', () => {
     expect(run({ perIp1m: [flood(80, 85)] }, [ban(85), ban(86, 'web-01', 'nginx-limit', 'unban')])[0].status).toBe('stopped')
   })
 
+  test('a ban inside the first window counts: Loki reports a minute at its end', () => {
+    // The first held point is minute 80, which counts lines from 79:00 to 80:00. A ban at
+    // 79:30 came after the flood began.
+    const a = run({ perIp1m: [flood(80, 85)] }, [{ ...ban(85), ts: minute(79) + 30_000 }])
+    expect(a[0].status).toBe('banned')
+  })
+
+  test('for a 5-minute signal the first window is 5 minutes', () => {
+    const a = run({ notFound5m: [series(at({}), [[80, 60]])] }, [{ ...ban(0), ts: minute(76) }])
+    expect(a[0].status).toBe('banned')
+  })
+
   test('a ban older than the attack does not count', () => {
     expect(run({ perIp1m: [flood(80, 85)] }, [ban(70)])[0].status).toBe('stopped')
   })

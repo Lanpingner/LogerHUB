@@ -83,6 +83,8 @@ const WINDOW: Record<AttackKind, Attack['window']> = {
   flood: '1m', network: '1m', guessing: '5m', scanning: '5m', throttled: '5m', attempts: '15m', fleet: '5m',
 }
 
+const WINDOW_MS: Record<Attack['window'], number> = { '1m': 60_000, '5m': 300_000, '15m': 900_000 }
+
 /** IPv4 → its /24, IPv6 → its /64. An IPv4-mapped IPv6 address counts as IPv4. */
 export function networkOf(ip: string): string {
   const b = ipBytes(ip)
@@ -274,9 +276,13 @@ function toAttack(c: Episode[], bans: BanEvent[], perIp5m: Map<string, Map<strin
   const instances = [...new Set(c.map((e) => e.instance))].sort()
   let note: string | undefined
   const targets: AttackTarget[] = instances.map((instance) => {
-    const last = Math.max(...c.filter((e) => e.instance === instance).map((e) => e.lastMs))
+    const mine = c.filter((e) => e.instance === instance)
+    const last = Math.max(...mine.map((e) => e.lastMs))
     const going = nowMs - last < quietMs
-    const ban = currentBan(bans, instance, covers, startMs)
+    // Loki reports a window's count at its end, so an episode's first held point comes up
+    // to one window after the attack began. A ban inside that window came after it too.
+    const began = Math.min(...mine.map((e) => e.startMs - WINDOW_MS[WINDOW[e.kind]]))
+    const ban = currentBan(bans, instance, covers, began)
     if (!ban) return { instance, status: going ? 'ongoing' : 'stopped' }
     if (going) {
       note ??= 'banned in ' + ban.jail + ' at ' + hhmm(ban.ts) + ', still sending requests'
