@@ -20,6 +20,7 @@ const PROXY = '{service=~".+"} | kind="proxy"'
 const BAN = '{service=~".+"} | kind="ban"'
 const TOP = 2000
 const MAX_LOCATIONS = 300
+const FLOOD_LEAD_MS = 60 * 60_000
 /** Sites kept per query. `host` is the visitor's Host header, so a scanner sending random
  *  ones must not be able to push the sites queries past Loki's series limit. */
 const SITES = 200
@@ -41,7 +42,7 @@ export interface MapLocation {
 }
 export interface ProxyPoint { instance: string; lat?: number; lon?: number }
 export interface CountryRow { country: string; requests: number; banned: number }
-export interface SiteRow { instance: string; host: string | null; upstream: string | null; requests: number; s5xx: number; p95?: number }
+export interface SiteRow { instance: string; host: string | null; upstream: string | null; requests: number; s5xx?: number; p95?: number }
 export type Section = 'attacks' | 'map' | 'countries' | 'sites' | 'totals'
 
 export interface EdgeOverview {
@@ -180,7 +181,11 @@ export async function edgeOverview(
     // Each signal on its own: one Loki refuses leaves the other kinds working, and the
     // detector is told which are missing rather than handed an empty answer.
     Promise.all(names.map(async (n) => {
-      try { return { n, series: toSeries(await range(q[n], startMs, nowMs)), ok: true } }
+      // Floods are judged against their own history, so their signals start an hour early:
+      // a flood already under way when the window opens has a high baseline by its first
+      // minute shown, and would never be found.
+      const from = n === 'perIp1m' || n === 'baselinePerMin' ? startMs - FLOOD_LEAD_MS : startMs
+      try { return { n, series: toSeries(await range(q[n], from, nowMs)), ok: true } }
       catch { partial.add('attacks'); return { n, series: [] as Series[], ok: false } }
     })).then((results) => ({
       ...(Object.fromEntries(results.map((r) => [r.n, r.series])) as unknown as Signals),
@@ -215,7 +220,9 @@ export async function edgeOverview(
     if (r?.country) bannedByCountry.set(r.country, (bannedByCountry.get(r.country) ?? 0) + 1)
   }
 
-  const attacks = detectAttacks(signals, banEvents(banRows), cfg, nowMs)
+  // The lead-in hour finds floods already under way; one that ended before the window is
+  // not part of it.
+  const attacks = detectAttacks(signals, banEvents(banRows), cfg, nowMs).filter((a) => a.lastMs >= startMs)
 
   // Where each attacker is: its busiest location over the range.
   const attackerLoc = new Map<string, { loc: string; country?: string; city?: string }>()
@@ -289,8 +296,12 @@ export async function edgeOverview(
       const k = siteKey(r.metric)
       const row: SiteRow = {
         instance: r.metric.instance ?? 'unknown', host: r.metric.host || null, upstream: r.metric.upstream || null,
-        requests: val(r.value), s5xx: s5.get(k) ?? 0,
+        requests: val(r.value),
       }
+      // A site missing from a 5xx answer that hit its cap may have errors that were not
+      // returned: unknown, never a confident 0%.
+      const s5xx = s5.get(k) ?? (site5xx.length >= SITES ? undefined : 0)
+      if (s5xx !== undefined) row.s5xx = s5xx
       if (p95.has(k)) row.p95 = p95.get(k)
       return row
     })

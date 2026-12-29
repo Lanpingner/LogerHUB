@@ -145,7 +145,8 @@ describe('edgeOverview', () => {
     // Nanoseconds, as Loki reads a whole number and as the rest of the console sends: a
     // whole number of seconds would be read as nanoseconds and ask about 1970.
     expect(range[0].searchParams.get('end')).toBe(String(NOW * 1e6))
-    expect(range[0].searchParams.get('start')).toBe(String((NOW - 15 * 60_000) * 1e6))
+    // An hour's lead-in before the 15-minute window, for floods already under way.
+    expect(range[0].searchParams.get('start')).toBe(String((NOW - 75 * 60_000) * 1e6))
     const inst = urls.map((u) => new URL(u)).find((u) => u.pathname.endsWith('/query') && isCountries(u.searchParams.get('query') ?? ''))!
     expect(inst.searchParams.get('time')).toBe(String(NOW * 1e6))
   })
@@ -157,7 +158,9 @@ describe('edgeOverview', () => {
     const decoded = urls.map((u) => decodeURIComponent(u))
     expect(decoded.some((u) => u.includes('[10080m]'))).toBe(true)
     const signal = urls.map((u) => new URL(u)).find((u) => isPerIp1m(u.searchParams.get('query') ?? ''))!
-    expect(signal.searchParams.get('start')).toBe(String((NOW - 1440 * 60_000) * 1e6))
+    expect(signal.searchParams.get('start')).toBe(String((NOW - 1500 * 60_000) * 1e6))
+    const notFound = urls.map((u) => new URL(u)).find((u) => (u.searchParams.get('query') ?? '').includes('status="404"'))!
+    expect(notFound.searchParams.get('start')).toBe(String((NOW - 1440 * 60_000) * 1e6))
   })
 
   test('a refused query marks its section partial and the rest still comes back', async () => {
@@ -186,10 +189,45 @@ describe('edgeOverview', () => {
     expect(urls.some((u) => decodeURIComponent(u).includes('%`'))).toBe(false)
   })
 
+  test('the flood signals reach an hour before the window, so a flood already under way is found', async () => {
+    const urls = fakeLoki(() => undefined)
+    await edgeOverview(15, { nowMs: NOW, env: {} })
+    const perIp = urls.map((u) => new URL(u)).find((u) => u.pathname.endsWith('/query_range') && isPerIp1m(u.searchParams.get('query') ?? ''))!
+    expect(perIp.searchParams.get('start')).toBe(String((NOW - 75 * 60_000) * 1e6))
+    const base = urls.map((u) => new URL(u)).find((u) => (u.searchParams.get('query') ?? '').includes('offset 1m'))!
+    expect(base.searchParams.get('start')).toBe(String((NOW - 75 * 60_000) * 1e6))
+  })
+
+  test('a flood that began before the window is listed; one that ended before it is not', async () => {
+    fakeLoki((q) => {
+      if (isPerIp1m(q)) return [
+        { metric: { ip: ATTACKER, instance: 'web-01' }, values: floodRange(60, 0, 2400) },
+        { metric: { ip: '198.51.100.9', instance: 'web-01' }, values: floodRange(70, 40, 2400) },
+      ]
+      return undefined
+    })
+    const o = await edgeOverview(15, { nowMs: NOW, env: {} })
+    expect(o.attacks.map((a) => a.source)).toEqual([ATTACKER])
+  })
+
+  test('when the 5xx query hits its cap, a site missing from it shows unknown, not 0', async () => {
+    fakeLoki((q) => {
+      const row = (i: number, v: string) => ({ metric: { instance: 'web-01', host: 'h' + i + '.example', upstream: 'u' }, value: [sec(NOW), v] as [number, string] })
+      if (has(q, 'by (instance, host, upstream)') && q.includes('5..')) return Array.from({ length: 200 }, (_, i) => row(i, '1'))
+      if (has(q, 'sum by (instance, host, upstream)')) return [...Array.from({ length: 200 }, (_, i) => row(i, '10')), row(999, '500')]
+      return undefined
+    })
+    const o = await edgeOverview(15, { nowMs: NOW, env: {} })
+    const missing = o.sites.find((s) => s.host === 'h999.example')!
+    expect(missing.s5xx).toBeUndefined()
+    expect(o.sites.find((s) => s.host === 'h1.example')!.s5xx).toBe(1)
+  })
+
   test('a refused baseline lists no floods and says the list is partial', async () => {
     fakeLoki((q, u) => (q.includes('offset 1m') ? 'refuse' : withFlood(q, u)))
     const o = await edgeOverview(15, { nowMs: NOW, env: {} })
     expect(o.partial).toContain('attacks')
+    // 2400/min is under the no-baseline bar of 300 x 10.
     expect(o.attacks.filter((a) => a.kind === 'flood')).toEqual([])
   })
 

@@ -69,6 +69,16 @@ describe('a long flood', () => {
     expect(a[0]).toMatchObject({ kind: 'flood', status: 'ongoing', startMs: minute(80), lastMs: minute(100) })
   })
 
+  test('a dip shorter than the quiet period does not end it', () => {
+    // Held 80..90, one minute at the floor (no point), then 92..100 with a baseline that has
+    // caught up: still the same flood.
+    const pts: [number, number][] = [...range(80, 90, 400), ...range(92, 100, 400)]
+    const base = pts.map(([m]) => [m, m < 85 ? 0 : 100] as [number, number])
+    const a = run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), base)] })
+    expect(a).toHaveLength(1)
+    expect(a[0]).toMatchObject({ startMs: minute(80), lastMs: minute(100), status: 'ongoing' })
+  })
+
   test('a busy address that was never a flood does not become one by staying busy', () => {
     const pts = range(80, 100, 400)
     expect(run({ perIp1m: [series(at({}), pts)], baselinePerMin: [series(at({}), pts.map(([m]) => [m, 100] as [number, number]))] })).toEqual([])
@@ -76,9 +86,14 @@ describe('a long flood', () => {
 })
 
 describe('a signal Loki could not answer', () => {
-  test('no baseline means no floods, not a baseline of 0', () => {
+  test('no baseline: an ordinary busy client is not a flood', () => {
     const a = detectAttacks({ ...sig({ perIp1m: [flood(98, 100)] }), unavailable: ['baselinePerMin'] }, [], CFG, NOW)
     expect(a).toEqual([])
+  })
+
+  test('no baseline: a flood over factor x floor is still a flood, so a refused baseline cannot hide one', () => {
+    const a = detectAttacks({ ...sig({ perIp1m: [flood(98, 100, 'web-01', 3001)] }), unavailable: ['baselinePerMin'] }, [], CFG, NOW)
+    expect(a[0]?.kind).toBe('flood')
   })
   test('other kinds still work without the baseline', () => {
     const a = detectAttacks({ ...sig({ perIp1m: [flood(98, 100)], notFound5m: [series(at({}), [[100, 60]])] }), unavailable: ['baselinePerMin'] }, [], CFG, NOW)

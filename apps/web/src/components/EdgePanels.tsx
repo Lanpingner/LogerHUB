@@ -51,7 +51,7 @@ export function EdgeSites({ rows, partial, onPick }: { rows: SiteRow[]; partial:
             <EmptyRow cols={6}>No proxy lines in this range</EmptyRow>
           ) : (
             rows.slice(0, 50).map((r) => {
-              const share = r.requests ? r.s5xx / r.requests : 0
+              const share = r.requests && r.s5xx !== undefined ? r.s5xx / r.requests : 0
               return (
                 <Box component="tr" key={r.instance + (r.host ?? '') + (r.upstream ?? '')} onClick={() => onPick(r)} sx={{ cursor: 'pointer', '&:hover': { background: C.raised } }}>
                   <Cell color={C.text}>{r.instance}</Cell>
@@ -60,7 +60,9 @@ export function EdgeSites({ rows, partial, onPick }: { rows: SiteRow[]; partial:
                     {r.upstream ?? 'static / not proxied'}
                   </Box>
                   <Cell right>{r.requests.toLocaleString()}</Cell>
-                  <Cell right color={share >= 0.01 ? C.error : share > 0 ? C.warning : C.text2}>{(share * 100).toFixed(1)}%</Cell>
+                  <Cell right color={r.s5xx === undefined ? C.muted : share >= 0.01 ? C.error : share > 0 ? C.warning : C.text2}>
+                    {r.s5xx === undefined ? '—' : (share * 100).toFixed(1) + '%'}
+                  </Cell>
                   <Cell right color={r.p95 !== undefined ? latencyColor(r.p95) : C.muted}>{r.p95 !== undefined ? Math.round(r.p95) + ' ms' : '—'}</Cell>
                 </Box>
               )

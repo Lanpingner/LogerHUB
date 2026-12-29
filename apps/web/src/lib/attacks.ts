@@ -173,13 +173,19 @@ export function detectAttacks(s: Signals, bans: BanEvent[], cfg: AttackConfig, n
   // raise the trailing hour's average, and without this a steady flood stopped counting
   // after about seven minutes — and could then read as banned while still sending.
   const baseline = index(s.baselinePerMin, ipKey)
-  const floodsKnowable = !s.unavailable?.includes('baselinePerMin')
-  for (const x of floodsKnowable ? s.perIp1m : []) {
+  // Without a baseline (Loki refused it) a flood needs floor x factor on its own: high
+  // enough that an ordinary busy client is not listed, low enough that refusing the
+  // baseline cannot hide a real flood.
+  const noBaseline = !!s.unavailable?.includes('baselinePerMin')
+  for (const x of s.perIp1m) {
     const b = baseline.get(ipKey(x.labels))
     let prevHeld = -Infinity
     for (const [t, v] of [...x.points].sort((p, q) => p[0] - q[0])) {
-      const fresh = v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0)
-      const sustained = v > cfg.floodPerMin && t - prevHeld <= 60_000
+      const fresh = noBaseline
+        ? v > cfg.floodPerMin * cfg.floodFactor
+        : v > cfg.floodPerMin && v > cfg.floodFactor * (b?.get(t) ?? 0)
+      // A dip shorter than the quiet period is the same flood, as for every other signal.
+      const sustained = v > cfg.floodPerMin && t - prevHeld < quietMs
       if (fresh || sustained) {
         hold('flood', x.labels, t, v)
         prevHeld = t
