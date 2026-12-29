@@ -1031,6 +1031,42 @@ if (cargoRan) {
   checks.push({ path: 'edge agent (skipped: cargo is missing)', status: 200, ok: true, missing: [] })
 }
 
+// --- central log levels: set for a service, followed by its client ------------------------
+// After every count above, which these lines would move. The level is written the way the
+// console's action writes it, then the gateway is told as the action tells it.
+{
+  const levelsDb = new DatabaseSync(DB_ABS)
+  levelsDb.prepare('INSERT INTO service_levels (service, send_level, print_level, updated_at) VALUES (?, ?, NULL, ?)').run('office-api', 'warn', Date.now())
+  levelsDb.close()
+  await fetch('http://127.0.0.1:' + GW_PORT + '/internal/reload', { method: 'POST', headers: { 'x-console-secret': CONSOLE_SECRET } })
+  const notices = []
+  const realWrite = process.stderr.write.bind(process.stderr)
+  process.stderr.write = (s, ...rest) => { if (String(s).includes('logerhub:')) notices.push(String(s)); return realWrite(s, ...rest) }
+  const office = createLogger({
+    url: 'ws://127.0.0.1:' + GW_PORT + '/v1/stream',
+    apiKey, service: 'office-api', env: 'prod', level: 'debug',
+    onError: (e) => console.log('[client!] ' + e.message),
+  })
+  office.info('levels: warm up')
+  await until(async () => notices.length > 0, 'the levels notice from the client')
+  office.info('levels: dropped by the console')
+  office.warn('levels: kept by the console')
+  await office.flush()
+  await office.close()
+  process.stderr.write = realWrite
+  const levelRows = async () => {
+    const res = await fetch('http://127.0.0.1:' + WEB_PORT + '/api/search?range=24h&limit=500&q=' + encodeURIComponent('levels'), { headers: { cookie } })
+    return ((await res.json()).rows ?? []).filter((r) => r.service === 'office-api').map((r) => r.msg)
+  }
+  await until(async () => (await levelRows()).includes('levels: kept by the console'), 'the warn line')
+  const got = await levelRows()
+  const missing = []
+  if (got.includes('levels: dropped by the console')) missing.push('an info line was sent despite the console\'s warn level')
+  if (!notices.some((n) => n.includes('send level warn set by LogerHUB (overrides level: "debug")'))) missing.push('no override notice: ' + JSON.stringify(notices))
+  checks.push({ path: 'central log levels: console warn beats the client\'s level: "debug"', status: 200, ok: missing.length === 0, missing })
+  await api('/api/service-levels', (b) => (b.levels?.['office-api']?.send === 'warn' ? [] : ['service-levels=' + JSON.stringify(b.levels)]))
+}
+
 // An unauthenticated request must be redirected with a real status and must
 // carry no console data. The status is asserted now that src/proxy.ts decides
 // this before rendering starts; it used to arrive as a meta refresh inside a
