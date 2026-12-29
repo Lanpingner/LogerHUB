@@ -118,3 +118,37 @@ it('refuses a batch on a key revoked without a reload', async () => {
   ws.send(JSON.stringify({ t: 'batch', id: 'b1', entries: [{ ts: new Date().toISOString(), level: 'info', msg: 'hi' }] }))
   expect(await closed).toBe(4401)
 }, 30_000)
+
+it('refuses a batch once the key no longer allows the sender address, and on reload', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'scope-'))
+  const db = join(dir, 'db.sqlite')
+  const out = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'seed.ts'), 'key', 'edge', 'edge-nginx', 'prod'], {
+    env: { ...process.env, LOGGUBER_DB: db }, encoding: 'utf8',
+  })
+  const key = /lgb_[\w-]+_[\w-]+/.exec(out.stdout)?.[0]
+  const port = 20000 + Math.floor(Math.random() * 20000)
+  child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', join(SRC, 'server.ts')], {
+    env: { ...process.env, PORT: String(port), LOGGUBER_DB: db, CONSOLE_SECRET: 's3cret-console', BOOTSTRAP_ADMIN: 'off', GEOIP: 'off', LOKI_URL: 'http://127.0.0.1:1' },
+    stdio: 'ignore',
+  })
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch('http://127.0.0.1:' + port + '/health')).ok) break } catch {}
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  const connect = () => new Promise<{ ws: WebSocket; closed: Promise<number> }>((resolve) => {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/v1/stream?service=edge-nginx&env=prod', { headers: { authorization: 'Bearer ' + key } })
+    const closed = new Promise<number>((r) => ws.on('close', (code) => r(code)))
+    ws.once('message', () => resolve({ ws, closed }))
+  })
+  const a = await connect()
+  const b = await connect()
+  // Only 192.0.2.0/24 may send now; this test connects from 127.0.0.1.
+  const sql = new DatabaseSync(db)
+  sql.prepare('UPDATE api_keys SET ip_allowlist = ?').run(JSON.stringify(['192.0.2.0/24']))
+  sql.close()
+  a.ws.send(JSON.stringify({ t: 'batch', id: 'b1', entries: [{ ts: new Date().toISOString(), level: 'info', msg: 'hi' }] }))
+  expect(await a.closed).toBe(4403)
+  const res = await fetch('http://127.0.0.1:' + port + '/internal/reload', { method: 'POST', headers: { 'x-console-secret': 's3cret-console' } })
+  expect(await res.json()).toEqual({ closed: 1 })
+  expect(await b.closed).toBe(4403)
+}, 30_000)

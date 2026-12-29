@@ -90,6 +90,20 @@ function log(msg: string, extra?: Record<string, unknown>) {
 
 interface Conn { keyId: string; service: string; env: string; ip: string }
 
+/**
+ * Whether a live connection's key still allows it, as the handshake would decide now:
+ * not revoked, the service and environment still in scope, the sender's address still
+ * allowed. One function for the reload and for every batch, so the two cannot drift.
+ */
+function stillAllowed(conn: Conn): 'ok' | 'revoked' | 'forbidden' {
+  const key = store.keyByKeyId(conn.keyId)
+  if (!key || key.disabled_at) return 'revoked'
+  if (!key.service_scope.includes(conn.service)) return 'forbidden'
+  if (key.env_scope && !key.env_scope.includes(conn.env)) return 'forbidden'
+  if (!ipAllowed(conn.ip, key.ip_allowlist, store.settings().globalIpAllowlist)) return 'forbidden'
+  return 'ok'
+}
+
 async function handleBatch(conn: Conn, frame: BatchFrame): Promise<{ ok: true } | { ok: false; reason: string; retryable: boolean }> {
   if (!frame.id || typeof frame.id !== 'string') return { ok: false, reason: 'missing batch id', retryable: false }
   if (!Array.isArray(frame.entries) || frame.entries.length === 0) {
@@ -283,12 +297,16 @@ wss.on('connection', (ws: WebSocket, _req: IncomingMessage, conn: Conn) => {
       // removed in the console is enforced here even if the console's reload never
       // arrived. One indexed SQLite read per batch. Nothing is acked, so the sender keeps
       // the batch.
-      const key = store.keyByKeyId(conn.keyId)
-      if (!key || key.disabled_at) { ws.close(4401, 'unauthorised'); return }
-      if (!key.service_scope.includes(conn.service) || (key.env_scope && !key.env_scope.includes(conn.env))) {
-        ws.close(4403, 'forbidden')
+      // Fails closed: if the store cannot answer, the batch is not stored and the socket
+      // goes (1011, retry later) rather than the exception escaping the handler.
+      let allowed: ReturnType<typeof stillAllowed>
+      try { allowed = stillAllowed(conn) } catch (e) {
+        store.logError(conn.keyId, 'auth_recheck_failed', String(e))
+        try { ws.close(1011, 'try again') } catch {}
         return
       }
+      if (allowed === 'revoked') { ws.close(4401, 'unauthorised'); return }
+      if (allowed === 'forbidden') { ws.close(4403, 'forbidden'); return }
       if (!allowBatch(conn.keyId)) {
         if (ws.readyState === ws.OPEN) {
           ws.send(JSON.stringify({ t: 'nack', id: frame.id, reason: 'rate limited', retryable: true }))
@@ -373,20 +391,28 @@ const server = createServer((req, res) => {
     }
     let closed = 0
     for (const [keyId, sockets] of liveByKeyId) {
-      const key = store.keyByKeyId(keyId)
+      let key: ReturnType<typeof store.keyByKeyId>
+      try { key = store.keyByKeyId(keyId) } catch (e) {
+        store.logError(keyId, 'auth_recheck_failed', String(e))
+        continue // the per-batch check still refuses this key's next batch if it must
+      }
       if (!key || key.disabled_at) {
         for (const ws of sockets) { try { ws.close(4401, 'revoked') } catch {}; closed++ }
         liveByKeyId.delete(keyId)
         continue
       }
-      // The key still exists, but its services or environments may have been edited:
-      // a socket writing something it no longer covers goes, the same way the handshake
-      // would refuse it now. 4403, so the client waits rather than retrying in a loop.
+      // The key still exists, but its services, environments or allowed addresses may have
+      // been edited: a socket it no longer covers goes, the same way the handshake would
+      // refuse it now. 4403, so the client waits rather than retrying in a loop.
       for (const ws of sockets) {
         const c = connOf.get(ws)
-        if (!c) continue
-        const inScope = key.service_scope.includes(c.service) && (!key.env_scope || key.env_scope.includes(c.env))
-        if (inScope) continue
+        let verdict: ReturnType<typeof stillAllowed> = 'ok'
+        try { verdict = c ? stillAllowed(c) : 'ok' } catch (e) {
+          // Fail closed here too, without letting the exception reach the HTTP server.
+          store.logError(keyId, 'auth_recheck_failed', String(e))
+          verdict = 'forbidden'
+        }
+        if (verdict === 'ok') continue
         try { ws.close(4403, 'forbidden') } catch {}
         sockets.delete(ws)
         closed++
