@@ -1,3 +1,5 @@
 export * from './protocol.ts'
 export * from './canonical.ts'
 export * from './query.ts'
+export * from './ip.ts'
+export * from './geo.ts'
