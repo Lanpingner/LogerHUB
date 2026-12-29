@@ -100,8 +100,11 @@ fn walk(v: Value, depth: usize) -> Value {
     match v {
         Value::String(s) => match container(&s) {
             Container::Parsed(parsed) => walk(parsed, depth + 1),
-            Container::Broken if names_a_secret(&s) => Value::String(UNREDACTABLE.to_string()),
-            Container::Broken | Container::NotJson => Value::String(scrub_url(&s).unwrap_or(s)),
+            Container::Broken => Value::String(UNREDACTABLE.to_string()),
+            // Any scheme, not only http(s): `myapp://cb?code=…` carries a credential the
+            // same way, and `url` cannot always parse it, so the strict cut applies.
+            Container::NotJson if s.contains("://") => Value::String(scrub_url_strict(&s)),
+            Container::NotJson => Value::String(s),
         },
         Value::Array(items) => Value::Array(items.into_iter().map(|i| walk(i, depth + 1)).collect()),
         Value::Object(map) => Value::Object(
@@ -121,7 +124,8 @@ enum Container {
     Parsed(Value),
     /// Starts like JSON and serde_json would not read it: a number out of range, a lone
     /// surrogate, nesting past its limit. JavaScript reads some of these and redacts them,
-    /// so passing the text through would ship what the other client hides.
+    /// so passing the text through would ship what the other client hides — and guessing
+    /// whether it names a secret is beaten by an escaped or fullwidth key. Always the marker.
     Broken,
 }
 
@@ -136,23 +140,18 @@ fn container(s: &str) -> Container {
     }
 }
 
-/// Whether text mentions anything a secret key would: a secret substring anywhere, or one
-/// of the exact key names in quotes. Used only to decide whether broken JSON may be kept,
-/// so it errs towards yes — `{nope` survives, `{"pwd":…` does not.
-fn names_a_secret(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    SECRET_SUBSTRINGS.iter().any(|s| lower.contains(s)) || DEFAULT_REDACT_KEYS.iter().any(|k| lower.contains(&format!("\"{k}\"")))
-}
+/// A query or fragment runs to the next whitespace. Not to a quote: a quote is legal inside
+/// a query, and stopping there leaves the rest of it in the line.
+static QUERY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([?#])\S*").expect("query regex"));
+/// Through the last `@` before the authority ends, whatever the userinfo contains.
+static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(://)[^/\s]*@").expect("userinfo regex"));
 
-static QUERY_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\?[^\s"']*"#).expect("query regex"));
-static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(://)[^/\s"'@]*@"#).expect("userinfo regex"));
-
-/// Free text with every query (`?` to the next space or quote) replaced by `?[redacted]`
-/// and every url's userinfo removed. For a line no parser understood: nothing in it can be
+/// Free text with every query and fragment replaced by `?[redacted]` / `#[redacted]` and
+/// every url's userinfo removed. For a line no parser understood: nothing in it can be
 /// redacted by key, so everything that might hold a credential goes.
 pub fn scrub_text(t: &str) -> String {
     let t = USERINFO.replace_all(t, "$1");
-    QUERY_IN_TEXT.replace_all(&t, "?[redacted]").into_owned()
+    QUERY_IN_TEXT.replace_all(&t, "$1[redacted]").into_owned()
 }
 
 /// `scrub_url`, failing closed: a value it cannot parse — another scheme, a broken url —
@@ -216,7 +215,9 @@ mod tests {
 
     #[test]
     fn a_value_that_reads_like_the_marker_does_not_swallow_the_next_one() {
-        assert_eq!(Value::Object(redact_query("q=%5Bredacted%5D&q=x")), json!({ "q": ["[redacted]", "x"] }));
+        // The first value starts like JSON and is not, so it is the other marker now; what
+        // matters here is that `x` after it survives.
+        assert_eq!(Value::Object(redact_query("q=%5Bredacted%5D&q=x")), json!({ "q": ["[unredactable]", "x"] }));
     }
 
     #[test]
@@ -241,8 +242,28 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_only_looks_like_json_is_kept() {
-        assert_eq!(Value::Object(redact_query("x=%7Bnope")), json!({ "x": "{nope" }));
+    fn a_value_that_starts_like_json_and_is_not_fails_closed() {
+        // No guessing at whether broken JSON names a secret: an escaped key name or a
+        // fullwidth one would get past any such check.
+        assert_eq!(Value::Object(redact_query("x=%7Bnope")), json!({ "x": "[unredactable]" }));
+        let q = format!("x={}", enc(r#"{"\u0074oken":"s3cret""#));
+        assert_eq!(Value::Object(redact_query(&q)), json!({ "x": "[unredactable]" }));
+    }
+
+    #[test]
+    fn a_url_of_another_scheme_inside_json_is_cut_too() {
+        let q = format!("x={}", enc(r#"{"cb":"android-app://com.x/p?token=s3cret"}"#));
+        assert_eq!(Value::Object(redact_query(&q)), json!({ "x": { "cb": "android-app://com.x/p" } }));
+        assert_eq!(Value::Object(redact_query(&format!("cb={}", enc("myapp://cb?code=s3cret")))), json!({ "cb": "myapp://cb" }));
+    }
+
+    #[test]
+    fn scrub_text_does_not_stop_at_a_quote() {
+        let got = scrub_text(r#"x /a?q='a'token=s3cret"b"c y https://u"x:p'w@h.io/p z"#);
+        assert!(!got.contains("s3cret") && !got.contains("p'w"), "{got}");
+        assert!(got.contains("https://h.io/p"), "{got}");
+        let got = scrub_text("see /p#access_token=s3cret here");
+        assert!(!got.contains("s3cret"), "{got}");
     }
 
     fn enc(v: &str) -> String {
