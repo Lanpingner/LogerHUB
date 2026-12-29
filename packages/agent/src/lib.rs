@@ -13,4 +13,6 @@
 pub mod parse;
 pub mod redact;
 pub mod spool;
+pub mod state;
+pub mod tail;
 pub mod wire;
